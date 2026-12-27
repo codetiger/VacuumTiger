@@ -6,6 +6,10 @@
 #   - Ensure ALSA speaker output is unmuted (`amixer -q sset "Audio speaker out" on`)
 #     and `/sys/class/gpio/gpio233` is exported (`direction=out`, `value=0`) if using
 #     the `speaker` component with `tinyplayer` / `aplay`.
+#   - Do NOT set `procd_set_param stdout 1` or `procd_set_param stderr 1` in OpenWrt /
+#     TinaLinux 3.4.39 init scripts: old `procd` stops draining the pipe after startup,
+#     causing `sangam-io` to deadlock in `pipe_wait` once 64 KiB of logs fill the pipe.
+#     Omit those params so fds 1/2 bind to `/dev/null` (and use `RUST_LOG=warn`).
 
 [device]
 type = "crl200s"

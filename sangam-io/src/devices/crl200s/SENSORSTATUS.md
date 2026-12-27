@@ -107,9 +107,13 @@ Frequency: ~110 Hz (every ~9ms, limited by 115200 baud)
 
 | Bit | Mask | Field | Description |
 |-----|------|-------|-------------|
-| 0 | 0x01 | Dock Connected | 1 = on charging dock |
+| 0 | 0x01 | Dock Connected | 1 = on charging dock (float / charge paused) |
 | 1 | 0x02 | Charging | 1 = actively charging |
 | 2-7 | - | Reserved | - |
+
+**Viomi V8 (GD32 `2.0.1_19082727`) 20 V dock behavior:**
+- During active CC/CV charging on the dock, bit 1 (`is_charging`) is `1` while bit 0 (`is_dock_connected`) stays `0`.
+- Once the 4S pack reaches 100% and enters CV cutoff/float cycling, bit 1 clears (`0`) and bit 0 sets (`1`), alternating cleanly between charge pulses and dock-float rest.
 
 **Code Reference:** [`constants.rs`](constants.rs) lines 95-96
 
@@ -118,6 +122,8 @@ Frequency: ~110 Hz (every ~9ms, limited by 115200 baud)
 - **Type:** u8
 - **Conversion:** `voltage_volts = raw_value / 10.0`
 - **Example:** Raw value 155 = 15.5V
+
+**Dock-float ADC artifact (Viomi V8):** When the charge MOSFET opens at 100% on the 20 V dock (`is_charging=false, is_dock_connected=true`, or during the transition packet), the GD32 voltage divider briefly reads the unloaded dock bus (`17.2–17.7 V`) before decaying back to resting 4S pack voltage (`16.1–16.4 V`). Do not treat single-packet `17–18 V` readings on the dock as cell overvoltage unless `is_charging` stays `true` or `battery_temp_c` climbs abnormally.
 
 **Battery Level Calculation:**
 ```
