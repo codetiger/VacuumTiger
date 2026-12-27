@@ -113,6 +113,9 @@ impl DeviceDriver for CRL200SDriver {
             &hardware.gd32_port,
             hardware.heartbeat_interval_ms,
             hardware.lidar_pwm,
+            hardware.motor_mode,
+            hardware.wheel_base_m,
+            hardware.wheel_speed_scale,
         )?;
 
         // Send initialization sequence

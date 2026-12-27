@@ -60,7 +60,7 @@ fn checksum(data: &[u8]) -> u16 {
 | **Motor Control** |
 | 0x65 | Motor Mode | 1 byte | ✅ | 5x | HIGH | Working in SangamIO, 0x00=idle, 0x02=nav mode |
 | 0x66 | Motor Velocity | 8 bytes | ✅ | 11473x | HIGH | Working in SangamIO, primary motion control |
-| 0x67 | Motor Speed | 4 bytes | ✅ | 0 | MEDIUM | Implemented but not used, direct wheel control |
+| 0x67 | Motor Speed | 8 bytes | ✅ | 0 | HIGH | Direct wheel speed control (`2x i32` LE ticks/s, Mode 1 / `0x65=0x01`) |
 | 0x68 | Air Pump (Vacuum) | 2 bytes | ✅ | 1x | HIGH | Working in SangamIO, matches AuxCtrl `packetBlowerSpeed` |
 | 0x69 | Side Brush | 1 byte | ✅ | 32x | HIGH | Working in SangamIO, matches AuxCtrl `packetBrushSpeed` |
 | 0x6A | Main Brush | 1 byte | ✅ | 31x | HIGH | Working in SangamIO, matches AuxCtrl `packetRollingSpeed` |
@@ -76,7 +76,7 @@ fn checksum(data: &[u8]) -> u16 {
 | 0x78 | Cliff IR Control | 1 byte | ✅ | 1x | HIGH | `ComponentControl { id: "cliff_ir", action: Enable/Disable }` |
 | 0x79 | Cliff IR Direction | 1 byte | ✅ | 1x | MEDIUM | `ComponentControl { id: "cliff_ir", action: Configure { direction } }` |
 | 0x86 | Dock IR Sensor | 1 byte | ❌ | 3x | MEDIUM | Payloads: 0x00=off, 0x41=on, dock detection sensor |
-| 0x9D | Unknown Sensor | 1 byte | ❌ | 2x | LOW | Payload 0x01, sent during init |
+| 0x9D | Sensor Power (5V Rail) | 1 byte | ✅ | 2x | HIGH | Payload `0x01` enables 5V peripheral rail (bumpers, wheel Hall encoders, LiDAR 5V); verified on Viomi V8 GD32 `2.0.1` |
 | **LED/UI** |
 | 0x8D | Button LED State | 1 byte | ✅ | 20x | HIGH | Working in SangamIO, 19 modes discovered (see LED section) |
 | **Power Management** |

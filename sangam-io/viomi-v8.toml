@@ -1,0 +1,32 @@
+# SangamIO configuration for Xiaomi Mi Robot Vacuum-Mop P (viomi.vacuum.v8 / CRL-200S).
+#
+# Verified on Viomi V8 with GD32F103 firmware 2.0.1_19082727 and Delta-2D LiDAR.
+#
+# Notes for standalone boot without stock RobotApp:
+#   - Ensure ALSA speaker output is unmuted (`amixer -q sset "Audio speaker out" on`)
+#     and `/sys/class/gpio/gpio233` is exported (`direction=out`, `value=0`) if using
+#     the `speaker` component with `tinyplayer` / `aplay`.
+#   - Do NOT set `procd_set_param stdout 1` or `procd_set_param stderr 1` in OpenWrt /
+#     TinaLinux 3.4.39 init scripts: old `procd` stops draining the pipe after startup,
+#     causing `sangam-io` to deadlock in `pipe_wait` once 64 KiB of logs fill the pipe.
+#     Omit those params so fds 1/2 bind to `/dev/null` (and use `RUST_LOG=warn`).
+
+[device]
+type = "crl200s"
+name = "Xiaomi Viomi V8 (CRL-200S)"
+
+[device.hardware]
+gd32_port = "/dev/ttyS3"
+lidar_port = "/dev/ttyS1"
+heartbeat_interval_ms = 20
+# 60% PWM spins the Delta-2D at ~5.1 Hz (belt stalls below ~50%).
+lidar_pwm = 60
+# Mode 2 (CMD 0x65 = 0x02) enables BOTH Delta-2D LiDAR and calibrated CMD 0x66 drive.
+# Mode 1 (CMD 0x65 = 0x01) uses direct CMD 0x67 wheel speeds but disables LiDAR motor.
+motor_mode = 2
+# Factory everest-server TParams kinematics for Viomi V8:
+wheel_base_m = 0.2418
+wheel_speed_scale = 4316.19
+
+[network]
+bind_address = "0.0.0.0:5555"

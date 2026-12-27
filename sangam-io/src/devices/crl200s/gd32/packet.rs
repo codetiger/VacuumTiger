@@ -81,15 +81,14 @@ impl TxPacket {
 
     /// Set motor velocity (CMD 0x66)
     ///
-    /// Linear: forward/backward speed (empirical units, positive = forward)
-    /// Angular: rotation speed (empirical units, positive = counter-clockwise)
-    /// Note: Units are converted from m/s and rad/s using VELOCITY_TO_DEVICE_UNITS (523)
+    /// Linear: forward/backward speed in GD32 ticks/s (`m/s * wheel_speed_scale`, positive = forward)
+    /// Angular: rotation speed in GD32 ticks/s (`rad/s * (wheel_base_m / 2) * wheel_speed_scale`, positive = CCW)
     #[inline]
-    pub fn set_velocity(&mut self, linear: i16, angular: i16) {
+    pub fn set_velocity(&mut self, linear: i32, angular: i32) {
         self.data[2] = 11; // LEN = cmd(1) + payload(8) + crc(2)
         self.data[3] = CMD_MOTOR_VELOCITY;
-        self.data[4..8].copy_from_slice(&(linear as i32).to_le_bytes());
-        self.data[8..12].copy_from_slice(&(angular as i32).to_le_bytes());
+        self.data[4..8].copy_from_slice(&linear.to_le_bytes());
+        self.data[8..12].copy_from_slice(&angular.to_le_bytes());
         self.finalize(8);
     }
 
@@ -237,6 +236,18 @@ impl TxPacket {
         self.finalize(1);
     }
 
+    /// Set 5V sensor/peripheral power rail (CMD 0x9D)
+    ///
+    /// Required on Viomi V8 / GD32 2.0.1 to power bumper switches, wheel Hall
+    /// encoders, and the Delta-2D LiDAR 5V rail.
+    #[inline]
+    pub fn set_sensor_power(&mut self, on: bool) {
+        self.data[2] = 4;
+        self.data[3] = CMD_SENSOR_POWER;
+        self.data[4] = if on { 0x01 } else { 0x00 };
+        self.finalize(1);
+    }
+
     /// Set cliff IR control (CMD 0x78)
     #[inline]
     pub fn set_cliff_ir(&mut self, enable: bool) {
@@ -255,16 +266,17 @@ impl TxPacket {
         self.finalize(1);
     }
 
-    /// Set motor speed - tank drive (CMD 0x64)
+    /// Set motor speed - direct wheel speeds (CMD 0x67, Mode 1)
     ///
-    /// Left/Right: individual wheel speeds in ticks/sec
+    /// Left/Right: individual wheel speeds in ticks/sec packed as two little-endian `i32`s
+    /// (8-byte payload, matching stock Viomi V8 `AuxCtrl` `packetMotorSpeed`).
     #[inline]
-    pub fn set_motor_speed(&mut self, left: i16, right: i16) {
-        self.data[2] = 7; // LEN = cmd(1) + payload(4) + crc(2)
+    pub fn set_motor_speed(&mut self, left: i32, right: i32) {
+        self.data[2] = 11; // LEN = cmd(1) + payload(8) + crc(2)
         self.data[3] = CMD_MOTOR_SPEED;
-        self.data[4..6].copy_from_slice(&left.to_le_bytes());
-        self.data[6..8].copy_from_slice(&right.to_le_bytes());
-        self.finalize(4);
+        self.data[4..8].copy_from_slice(&left.to_le_bytes());
+        self.data[8..12].copy_from_slice(&right.to_le_bytes());
+        self.finalize(8);
     }
 
     // ========================================================================
@@ -439,11 +451,16 @@ pub fn heartbeat_packet() -> TxPacket {
     pkt
 }
 
+/// Create a pre-configured motor mode packet for the specified mode byte (reusable)
+pub fn motor_mode_packet(mode: u8) -> TxPacket {
+    let mut pkt = TxPacket::new();
+    pkt.set_motor_mode(mode);
+    pkt
+}
+
 /// Create a pre-configured motor mode navigation packet (reusable)
 pub fn motor_mode_nav_packet() -> TxPacket {
-    let mut pkt = TxPacket::new();
-    pkt.set_motor_mode_nav();
-    pkt
+    motor_mode_packet(0x02)
 }
 
 /// Create a pre-configured STM32 data request packet (reusable)
@@ -509,6 +526,41 @@ mod tests {
         assert_eq!(pkt.as_bytes()[1], 0xFB);
         assert_eq!(pkt.as_bytes()[2], 11); // LEN
         assert_eq!(pkt.as_bytes()[3], CMD_MOTOR_VELOCITY);
+    }
+
+    #[test]
+    fn test_motor_speed_packet_8_bytes() {
+        let mut pkt = TxPacket::new();
+        pkt.set_motor_speed(446, -446);
+
+        // Verify structure: [FA FB] [0B] [67] [left i32 LE] [right i32 LE] [crc 2] = 14 bytes
+        assert_eq!(pkt.as_bytes().len(), 14);
+        assert_eq!(pkt.as_bytes()[0], 0xFA);
+        assert_eq!(pkt.as_bytes()[1], 0xFB);
+        assert_eq!(pkt.as_bytes()[2], 11); // LEN = cmd(1) + payload(8) + crc(2)
+        assert_eq!(pkt.as_bytes()[3], CMD_MOTOR_SPEED);
+        assert_eq!(
+            i32::from_le_bytes(pkt.as_bytes()[4..8].try_into().unwrap()),
+            446
+        );
+        assert_eq!(
+            i32::from_le_bytes(pkt.as_bytes()[8..12].try_into().unwrap()),
+            -446
+        );
+    }
+
+    #[test]
+    fn test_sensor_power_packet() {
+        let mut pkt = TxPacket::new();
+        pkt.set_sensor_power(true);
+
+        // Verify structure: [FA FB] [04] [9D] [01] [crc 2] = 7 bytes
+        assert_eq!(pkt.as_bytes().len(), 7);
+        assert_eq!(pkt.as_bytes()[0], 0xFA);
+        assert_eq!(pkt.as_bytes()[1], 0xFB);
+        assert_eq!(pkt.as_bytes()[2], 4);
+        assert_eq!(pkt.as_bytes()[3], CMD_SENSOR_POWER);
+        assert_eq!(pkt.as_bytes()[4], 0x01);
     }
 
     #[test]

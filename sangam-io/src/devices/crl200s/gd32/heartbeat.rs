@@ -39,7 +39,7 @@
 //! **Workaround**: Enable lidar (even at low PWM) before enabling wheel motors
 //! for sustained operation.
 
-use super::packet::{TxPacket, heartbeat_packet, motor_mode_nav_packet, request_stm32_packet};
+use super::packet::{TxPacket, heartbeat_packet, motor_mode_packet, request_stm32_packet};
 use super::state::ComponentState;
 use serialport::SerialPort;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,14 +104,22 @@ pub(super) fn heartbeat_loop(
     // Pre-allocated packets - created once, reused every cycle
     // =========================================================
     let heartbeat = heartbeat_packet();
-    let motor_mode_nav = motor_mode_nav_packet();
+    let active_mode = component_state.motor_mode;
+    let motor_mode_active = motor_mode_packet(active_mode);
+    let motor_mode_idle = motor_mode_packet(0x00);
     let stm32_request = request_stm32_packet();
     let mut pkt = TxPacket::new(); // For variable commands (velocity, actuators)
 
     // Counter for periodic STM32 data request (0x0D)
     // Response contents are TBD but request is sent to match stock firmware behavior.
-    let stm32_request_interval = STM32_REQUEST_INTERVAL_MS / interval_ms;
+    let stm32_request_interval = (STM32_REQUEST_INTERVAL_MS / interval_ms).max(1);
     let mut stm32_request_counter: u64 = 0;
+
+    // Track LiDAR power (0x97) state inside active mode so 0x97=1 is reliably asserted
+    // AFTER GD32 transitions out of idle (0x65 != 0x00) and refreshed periodically (~500ms).
+    let lidar_power_refresh_interval = (500 / interval_ms).max(1);
+    let mut lidar_power_asserted = false;
+    let mut lidar_power_counter: u64 = 0;
 
     while !shutdown.load(Ordering::Relaxed) {
         // Use blocking lock to ensure commands are always sent
@@ -124,17 +132,20 @@ pub(super) fn heartbeat_loop(
         let (vacuum, main_brush, side_brush, water_pump) = component_state.get_component_speeds();
         let lidar_enabled = component_state.lidar_enabled.load(Ordering::Relaxed);
         let (linear, angular) = component_state.get_velocities();
+        let (left_wheel, right_wheel) = component_state.get_wheel_speeds();
 
         // Motor mode is needed if any component is active OR wheel motor is explicitly enabled
         let any_component_active = component_state.any_active();
 
-        // Send motor mode 0x02 when first component is enabled
+        // Send active motor mode when first component is enabled
         if any_component_active && !component_state.motor_mode_set.load(Ordering::Relaxed) {
-            if motor_mode_nav.send_to(&mut *port).is_ok() {
+            if motor_mode_active.send_to(&mut *port).is_ok() {
                 component_state
                     .motor_mode_set
                     .store(true, Ordering::Relaxed);
-                log::debug!("Motor mode set to navigation (0x02)");
+                lidar_power_asserted = false;
+                lidar_power_counter = 0;
+                log::debug!("Motor mode set to active (0x{:02X})", active_mode);
                 // Wait for GD32 firmware to process mode switch (see MODE_SWITCH_DELAY_MS docs).
                 // Releasing the port lock during sleep allows other operations to proceed.
                 drop(port);
@@ -142,26 +153,47 @@ pub(super) fn heartbeat_loop(
                 continue; // Skip commands this cycle, send them next cycle
             }
         } else if !any_component_active && component_state.motor_mode_set.load(Ordering::Relaxed) {
-            // Reset flag when all components are off
+            // Cleanly turn off LiDAR if it was asserted, then exit active motor mode
+            if lidar_power_asserted {
+                pkt.set_lidar_pwm(0);
+                let _ = pkt.send_to(&mut *port);
+                pkt.set_lidar_power(false);
+                let _ = pkt.send_to(&mut *port);
+                lidar_power_asserted = false;
+            }
+            let _ = motor_mode_idle.send_to(&mut *port);
             component_state
                 .motor_mode_set
                 .store(false, Ordering::Relaxed);
         }
 
         if component_state.motor_mode_set.load(Ordering::Relaxed) {
-            // Send motor mode 0x02 periodically to keep GD32 in navigation mode
-            let _ = motor_mode_nav.send_to(&mut *port);
+            // Send active motor mode periodically to keep GD32 active
+            let _ = motor_mode_active.send_to(&mut *port);
 
-            // Motor mode 0x02 active - send velocity command as heartbeat
-            pkt.set_velocity(linear, angular);
-            if let Err(e) = pkt.send_to(&mut *port) {
-                log::error!("Velocity heartbeat send failed: {}", e);
+            // Send motion command according to configured motor mode
+            if active_mode == 1 {
+                pkt.set_motor_speed(left_wheel, right_wheel);
+                if let Err(e) = pkt.send_to(&mut *port) {
+                    log::error!("Wheel speed (0x67) heartbeat send failed: {}", e);
+                } else {
+                    log::trace!(
+                        "Wheel speed heartbeat sent: left={}, right={}",
+                        left_wheel,
+                        right_wheel
+                    );
+                }
             } else {
-                log::trace!(
-                    "Velocity heartbeat sent: linear={}, angular={}",
-                    linear,
-                    angular
-                );
+                pkt.set_velocity(linear, angular);
+                if let Err(e) = pkt.send_to(&mut *port) {
+                    log::error!("Velocity (0x66) heartbeat send failed: {}", e);
+                } else {
+                    log::trace!(
+                        "Velocity heartbeat sent: linear={}, angular={}",
+                        linear,
+                        angular
+                    );
+                }
             }
 
             // Send component commands every cycle (reuse same pkt buffer)
@@ -185,13 +217,35 @@ pub(super) fn heartbeat_loop(
                 let _ = pkt.send_to(&mut *port);
             }
 
-            // Send lidar PWM if enabled (static value)
+            // Assert 5V sensor rail (0x9D=1) + LiDAR power (0x97=1) after active mode entry
+            // and keep PWM (0x71) fed every cycle
             if lidar_enabled {
+                if !lidar_power_asserted || lidar_power_counter == 0 {
+                    if !lidar_power_asserted {
+                        pkt.set_sensor_power(true);
+                        let _ = pkt.send_to(&mut *port);
+                    }
+                    pkt.set_lidar_power(true);
+                    if let Err(e) = pkt.send_to(&mut *port) {
+                        log::error!("Lidar power (0x97=1) send failed: {}", e);
+                    } else {
+                        lidar_power_asserted = true;
+                    }
+                }
+                lidar_power_counter = (lidar_power_counter + 1) % lidar_power_refresh_interval;
+
                 let pwm = component_state.get_lidar_pwm();
                 pkt.set_lidar_pwm(pwm);
                 if let Err(e) = pkt.send_to(&mut *port) {
                     log::error!("Lidar PWM send failed: {}", e);
                 }
+            } else if lidar_power_asserted {
+                pkt.set_lidar_pwm(0);
+                let _ = pkt.send_to(&mut *port);
+                pkt.set_lidar_power(false);
+                let _ = pkt.send_to(&mut *port);
+                lidar_power_asserted = false;
+                lidar_power_counter = 0;
             }
         } else {
             // No components active - send regular heartbeat

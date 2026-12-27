@@ -18,19 +18,21 @@ Frequency: ~110 Hz (every ~9ms, limited by 115200 baud)
 | Offset (Hex) | Offset (Dec) | Size | Field | Type | Description |
 |--------------|--------------|------|-------|------|-------------|
 | 0x00 | 0 | 1 | Reserved | - | Unknown purpose |
-| 0x01 | 1 | 1 | Bumper Flags | u8 | Bit-field for bumper sensors |
-| 0x02 | 2 | 1 | Reserved | - | Unknown purpose |
-| 0x03 | 3 | 1 | Cliff Flags | u8 | Bit-field for cliff sensors |
-| 0x04 | 4 | 1 | Dustbox Flags | u8 | Bit-field for dustbox detection |
-| 0x05-0x06 | 5-6 | 2 | Reserved | - | Unknown purpose |
-| 0x07 | 7 | 1 | Charging Flags | u8 | Bit-field for charging/dock status |
+| 0x01 | 1 | 1 | Bumper Flags | u8 | Left (`0x0C`), Right (`0x03`) |
+| 0x02 | 2 | 1 | Wheel Drop Flags | u8 | Wheel lift switches (`0x02`=left, `0x01`=right) |
+| 0x03 | 3 | 1 | Cliff Flags | u8 | Bit-field for 4 cliff IR sensors |
+| 0x04 | 4 | 1 | Attachment Flags | u8 | `0x04`=dustbox, `0x02`=mop pad, `0x01`=waterbox |
+| 0x05 | 5 | 1 | Geomagnetism Flags | u8 | Virtual wall magnetic strip (`0x02`=left, `0x01`=right) |
+| 0x06 | 6 | 1 | Dock IR Receivers | u8 | High nibble=left IR beacon, low nibble=right IR beacon |
+| 0x07 | 7 | 1 | Charging Flags | u8 | `0x01`=dock connected, `0x02`=charging |
 | 0x08 | 8 | 1 | Battery Voltage | u8 | Raw voltage (value / 10 = volts) |
-| 0x09-0x0F | 9-15 | 7 | Reserved | - | Unknown purpose |
+| 0x09 | 9 | 1 | Battery Temperature | i8 | Signed battery pack temperature in °C |
+| 0x0A-0x0F | 10-15 | 6 | Reserved | - | Unknown purpose |
 | 0x10-0x11 | 16-17 | 2 | Left Wheel Encoder | u16 LE | Encoder tick count (lower 16 bits) |
 | 0x12-0x17 | 18-23 | 6 | Reserved | - | May be upper bytes of encoder or unused |
 | 0x18-0x19 | 24-25 | 2 | Right Wheel Encoder | u16 LE | Encoder tick count (lower 16 bits) |
 | 0x1A-0x1F | 26-31 | 6 | Reserved | - | May be upper bytes of encoder or unused |
-| 0x20-0x27 | 32-39 | 8 | Reserved | - | Unknown purpose |
+| 0x20-0x27 | 32-39 | 8 | Wheel Velocity Counters | i32×2 LE | Left/Right wheel speed counters |
 | 0x28-0x29 | 40-41 | 2 | Gyro X (Yaw) | i16 LE | Raw gyroscope yaw rate |
 | 0x2A-0x2B | 42-43 | 2 | Accel X | i16 LE | Raw accelerometer X |
 | 0x2C-0x2D | 44-45 | 2 | Gyro Y (Pitch) | i16 LE | Raw gyroscope pitch rate |
@@ -41,12 +43,26 @@ Frequency: ~110 Hz (every ~9ms, limited by 115200 baud)
 | 0x36-0x37 | 54-55 | 2 | Tilt Y | i16 LE | LP-filtered gravity vector Y |
 | 0x38-0x39 | 56-57 | 2 | Tilt Z | i16 LE | LP-filtered gravity vector Z |
 | 0x3A-0x3B | 58-59 | 2 | Start Button | u16 LE | Button press state |
-| 0x3C-0x3D | 60-61 | 2 | Reserved | - | Unknown (may be part of button state) |
+| 0x3C-0x3D | 60-61 | 2 | Point / Spot Button | u16 LE | Spot button press state (`getPointKey`) |
 | 0x3E-0x3F | 62-63 | 2 | Dock Button | u16 LE | Button press state |
-| 0x40-0x45 | 64-69 | 6 | Reserved | - | Unknown purpose |
+| 0x40 | 64 | 1 | Control Flags | u8 | `0x01`=active, `0x02`=sleep, `0x20`=5V sensor rail |
+| 0x41 | 65 | 1 | Motor Control Mode | u8 | Active GD32 motor control mode |
+| 0x42 | 66 | 1 | Water Pump State | u8 | Low nibble = water pump gear |
+| 0x43 | 67 | 1 | Brush Feedback | i8 | Signed brush speed feedback |
+| 0x44 | 68 | 1 | Blower PWM Feedback | u8 | Vacuum blower PWM % |
+| 0x45 | 69 | 1 | Blower Speed | u8 | Raw × 100 RPM (`getBlowerSpeed`) |
 | 0x46 | 70 | 1 | Water Tank Level | u8 | 0=empty, 100=full (2-in-1 mop box) |
-| 0x47-0x4F | 71-79 | 9 | Reserved | - | Unknown purpose |
-| 0x50-0x5F | 80-95 | 16 | Reserved | - | Padding to 96 bytes |
+| 0x47 | 71 | 1 | Reserved | - | Unknown |
+| 0x48-0x49 | 72-73 | 2 | Aux Current | u16 LE | Auxiliary current channel |
+| 0x4A-0x4B | 74-75 | 2 | Left Wheel Current | u16 LE | Left wheel motor current (mA) |
+| 0x4C-0x4D | 76-77 | 2 | Right Wheel Current | u16 LE | Right wheel motor current (mA) |
+| 0x4E-0x4F | 78-79 | 2 | Side Brush Current | u16 LE | Side brush motor current (mA) |
+| 0x50-0x51 | 80-81 | 2 | Main Brush Current | u16 LE | Main roller brush current (mA) |
+| 0x52-0x53 | 82-83 | 2 | Blower Current | u16 LE | Vacuum blower current (mA) |
+| 0x54-0x55 | 84-85 | 2 | Battery Current | u16 LE | Battery pack current (raw × 0.5 mA) |
+| 0x56-0x57 | 86-87 | 2 | Compass Valid | i16 LE | > 0 when magnetometer data is valid |
+| 0x58-0x5D | 88-93 | 6 | Magnetometer X/Y/Z | i16×3 LE | Compass X/Y/Z (raw / 100.0) |
+| 0x5E-0x5F | 94-95 | 2 | Reserved | - | Padding to 96 bytes |
 
 ---
 
@@ -91,9 +107,13 @@ Frequency: ~110 Hz (every ~9ms, limited by 115200 baud)
 
 | Bit | Mask | Field | Description |
 |-----|------|-------|-------------|
-| 0 | 0x01 | Dock Connected | 1 = on charging dock |
+| 0 | 0x01 | Dock Connected | 1 = on charging dock (float / charge paused) |
 | 1 | 0x02 | Charging | 1 = actively charging |
 | 2-7 | - | Reserved | - |
+
+**Viomi V8 (GD32 `2.0.1_19082727`) 20 V dock behavior:**
+- During active CC/CV charging on the dock, bit 1 (`is_charging`) is `1` while bit 0 (`is_dock_connected`) stays `0`.
+- Once the 4S pack reaches 100% and enters CV cutoff/float cycling, bit 1 clears (`0`) and bit 0 sets (`1`), alternating cleanly between charge pulses and dock-float rest.
 
 **Code Reference:** [`constants.rs`](constants.rs) lines 95-96
 
@@ -102,6 +122,8 @@ Frequency: ~110 Hz (every ~9ms, limited by 115200 baud)
 - **Type:** u8
 - **Conversion:** `voltage_volts = raw_value / 10.0`
 - **Example:** Raw value 155 = 15.5V
+
+**Dock-float ADC artifact (Viomi V8):** When the charge MOSFET opens at 100% on the 20 V dock (`is_charging=false, is_dock_connected=true`, or during the transition packet), the GD32 voltage divider briefly reads the unloaded dock bus (`17.2–17.7 V`) before decaying back to resting 4S pack voltage (`16.1–16.4 V`). Do not treat single-packet `17–18 V` readings on the dock as cell overvoltage unless `is_charging` stays `true` or `battery_temp_c` climbs abnormally.
 
 **Battery Level Calculation:**
 ```
