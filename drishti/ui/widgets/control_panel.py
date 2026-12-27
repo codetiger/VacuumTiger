@@ -13,24 +13,31 @@ Provides UI controls organized in collapsible groups:
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QSlider, QPushButton, QFrame, QGridLayout, QSpinBox,
-    QScrollArea
+    QScrollArea, QComboBox
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont
+
+import math
+import time
 
 from .collapsible_group import CollapsibleGroup
 from .compact_actuator import CompactActuatorRow
 
 
 class LidarControl(QWidget):
-    """Widget for lidar control with toggle button and packet count."""
+    """Widget for lidar control with toggle button, packet count, and live PWM slider."""
 
     lidar_toggled = pyqtSignal(bool)
+    pwm_changed = pyqtSignal(int)
+
+    DEFAULT_PWM = 60
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.packet_count = 0
         self.enabled = False
+        self.pwm_percent = self.DEFAULT_PWM
         self._setup_ui()
 
         self.timeout_timer = QTimer(self)
@@ -38,31 +45,72 @@ class LidarControl(QWidget):
         self.timeout_timer.setSingleShot(True)
 
     def _setup_ui(self):
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
 
         title = QLabel("Lidar")
         title.setStyleSheet("color: #aaa;")
-        layout.addWidget(title)
+        top_row.addWidget(title)
 
         self.toggle_btn = QPushButton("OFF")
         self.toggle_btn.setCheckable(True)
         self.toggle_btn.setFixedWidth(45)
+        self.toggle_btn.setFocusPolicy(Qt.NoFocus)
         self.toggle_btn.clicked.connect(self._on_toggle)
         self._update_toggle_style()
-        layout.addWidget(self.toggle_btn)
+        top_row.addWidget(self.toggle_btn)
 
         self.status_dot = QLabel()
         self.status_dot.setFixedSize(10, 10)
         self.status_dot.setStyleSheet("background-color: #666; border-radius: 5px;")
-        layout.addWidget(self.status_dot)
+        top_row.addWidget(self.status_dot)
 
         self.status_label = QLabel("--")
         self.status_label.setStyleSheet("color: #777; font-size: 9px;")
-        layout.addWidget(self.status_label)
+        top_row.addWidget(self.status_label)
 
-        layout.addStretch()
+        top_row.addStretch()
+        layout.addLayout(top_row)
+
+        # Live PWM slider row
+        pwm_row = QHBoxLayout()
+        pwm_row.setSpacing(6)
+
+        pwm_title = QLabel("PWM")
+        pwm_title.setStyleSheet("color: #777; font-size: 9px;")
+        pwm_title.setFixedWidth(28)
+        pwm_row.addWidget(pwm_title)
+
+        self.pwm_slider = QSlider(Qt.Horizontal)
+        self.pwm_slider.setRange(50, 100)
+        self.pwm_slider.setSingleStep(5)
+        self.pwm_slider.setPageStep(10)
+        self.pwm_slider.setValue(self.DEFAULT_PWM)
+        self.pwm_slider.setFocusPolicy(Qt.NoFocus)
+        self.pwm_slider.valueChanged.connect(self._on_pwm_label_update)
+        self.pwm_slider.sliderReleased.connect(self._on_pwm_released)
+        pwm_row.addWidget(self.pwm_slider)
+
+        self.pwm_label = QLabel(f"{self.DEFAULT_PWM}%")
+        self.pwm_label.setFixedWidth(30)
+        self.pwm_label.setStyleSheet("color: #00BCD4; font-size: 9px; font-weight: bold;")
+        pwm_row.addWidget(self.pwm_label)
+
+        layout.addLayout(pwm_row)
+
+    def _on_pwm_label_update(self, value: int):
+        self.pwm_percent = value
+        self.pwm_label.setText(f"{value}%")
+        # Emit immediately on track clicks; drags emit once on sliderReleased
+        if not self.pwm_slider.isSliderDown():
+            self.pwm_changed.emit(value)
+
+    def _on_pwm_released(self):
+        self.pwm_changed.emit(self.pwm_slider.value())
 
     def _on_toggle(self):
         self.enabled = self.toggle_btn.isChecked()
@@ -98,6 +146,525 @@ class LidarControl(QWidget):
         self.status_dot.setStyleSheet("background-color: #555; border-radius: 5px;")
 
 
+class SensorPowerControl(QWidget):
+    """5V peripheral/sensor rail power control (CMD 0x9D)."""
+
+    command_requested = pyqtSignal(dict)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.enabled = True
+        self._last_toggle_time = 0.0
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        title = QLabel("5V Rail")
+        title.setStyleSheet("color: #aaa;")
+        layout.addWidget(title)
+
+        self.toggle_btn = QPushButton("ON")
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(True)
+        self.toggle_btn.setFixedWidth(45)
+        self.toggle_btn.setFocusPolicy(Qt.NoFocus)
+        self.toggle_btn.clicked.connect(self._on_toggle)
+        self._update_style()
+        layout.addWidget(self.toggle_btn)
+
+        self.status_dot = QLabel()
+        self.status_dot.setFixedSize(10, 10)
+        self.status_dot.setStyleSheet("background-color: #666; border-radius: 5px;")
+        layout.addWidget(self.status_dot)
+
+        self.state_label = QLabel("0x9D")
+        self.state_label.setStyleSheet("color: #777; font-size: 9px;")
+        layout.addWidget(self.state_label)
+
+        layout.addStretch()
+
+    def _on_toggle(self):
+        self.enabled = self.toggle_btn.isChecked()
+        self._last_toggle_time = time.monotonic()
+        self._update_style()
+        action = "Enable" if self.enabled else "Disable"
+        self.command_requested.emit({
+            "type": "ComponentControl",
+            "id": "sensor_power",
+            "action": {"type": action}
+        })
+
+    def _update_style(self):
+        if self.enabled:
+            self.toggle_btn.setText("ON")
+            self.toggle_btn.setStyleSheet(
+                "background-color: #4CAF50; color: white; font-weight: bold;"
+            )
+        else:
+            self.toggle_btn.setText("OFF")
+            self.toggle_btn.setStyleSheet("background-color: #555; color: #ccc;")
+
+    def update_state(self, power_on: bool):
+        color = "#4CAF50" if power_on else "#f44336"
+        self.status_dot.setStyleSheet(f"background-color: {color}; border-radius: 5px;")
+        self.state_label.setText("ON" if power_on else "OFF")
+        self.state_label.setStyleSheet(f"color: {color}; font-size: 9px;")
+        if time.monotonic() - self._last_toggle_time > 1.0 and self.enabled != power_on:
+            self.enabled = power_on
+            self.toggle_btn.blockSignals(True)
+            self.toggle_btn.setChecked(power_on)
+            self.toggle_btn.blockSignals(False)
+            self._update_style()
+
+
+class SpeakerControl(QWidget):
+    """Onboard speaker controls via SangamIO Linux ALSA component."""
+
+    command_requested = pyqtSignal(dict)
+
+    BUILT_IN_CLIPS = [
+        ("I am here", "31sound_I_am_here.mp3"),
+        ("Power on", "30sound_power_on.mp3"),
+        ("Test ready", "sound_test_ready.mp3"),
+        ("Test success", "sound_test_success.mp3"),
+        ("Charging start", "26sound_charging_start.mp3"),
+        ("Go charge", "27sound_go_charge.mp3"),
+        ("Clean stop", "43sound_auto_clean_stop.mp3"),
+        ("Bumper alert", "115sound_exception_bumper.mp3"),
+        ("Cliff alert", "113sound_exception_cliff.mp3"),
+        ("Magnetic wall", "114sound_exception_magnetic.mp3"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.volume = 50
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        # Volume row
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(6)
+
+        vol_title = QLabel("Spk Vol")
+        vol_title.setStyleSheet("color: #aaa; font-size: 9px;")
+        vol_title.setFixedWidth(40)
+        vol_row.addWidget(vol_title)
+
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setSingleStep(5)
+        self.vol_slider.setPageStep(10)
+        self.vol_slider.setValue(self.volume)
+        self.vol_slider.setFocusPolicy(Qt.NoFocus)
+        self.vol_slider.valueChanged.connect(self._on_vol_label)
+        self.vol_slider.sliderReleased.connect(self._on_vol_released)
+        vol_row.addWidget(self.vol_slider)
+
+        self.vol_label = QLabel(f"{self.volume}%")
+        self.vol_label.setFixedWidth(30)
+        self.vol_label.setStyleSheet("color: #4CAF50; font-size: 9px; font-weight: bold;")
+        vol_row.addWidget(self.vol_label)
+        layout.addLayout(vol_row)
+
+        # Quick action buttons
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(4)
+
+        btn_style = "background-color: #555; color: #e0e0e0; padding: 3px 6px; font-size: 10px;"
+        btn_accent = "background-color: #2196F3; color: white; padding: 3px 6px; font-size: 10px; font-weight: bold;"
+        btn_stop = "background-color: #8B4513; color: #e0e0e0; padding: 3px 6px; font-size: 10px;"
+
+        beep_btn = QPushButton("Beep")
+        beep_btn.setFocusPolicy(Qt.NoFocus)
+        beep_btn.setStyleSheet(btn_accent)
+        beep_btn.clicked.connect(self._on_beep)
+        btn_row.addWidget(beep_btn)
+
+        find_btn = QPushButton("Find Me")
+        find_btn.setFocusPolicy(Qt.NoFocus)
+        find_btn.setStyleSheet(btn_style)
+        find_btn.clicked.connect(self._on_find_me)
+        btn_row.addWidget(find_btn)
+
+        stop_btn = QPushButton("Stop")
+        stop_btn.setFocusPolicy(Qt.NoFocus)
+        stop_btn.setStyleSheet(btn_stop)
+        stop_btn.clicked.connect(self._on_stop)
+        btn_row.addWidget(stop_btn)
+        layout.addLayout(btn_row)
+
+        # Clip selector row
+        clip_row = QHBoxLayout()
+        clip_row.setSpacing(4)
+
+        self.clip_combo = QComboBox()
+        self.clip_combo.setFocusPolicy(Qt.ClickFocus)
+        self.clip_combo.activated.connect(lambda _idx: self.clip_combo.clearFocus())
+        self.clip_combo.setStyleSheet(
+            "QComboBox { background-color: #3a3a3a; color: #e0e0e0; border: 1px solid #555; font-size: 10px; padding: 2px; }"
+            "QComboBox QAbstractItemView { background-color: #3a3a3a; color: #e0e0e0; selection-background-color: #2196F3; }"
+        )
+        for label, filename in self.BUILT_IN_CLIPS:
+            self.clip_combo.addItem(label, filename)
+        clip_row.addWidget(self.clip_combo, stretch=1)
+
+        play_btn = QPushButton("Play")
+        play_btn.setFixedWidth(42)
+        play_btn.setFocusPolicy(Qt.NoFocus)
+        play_btn.setStyleSheet(btn_style)
+        play_btn.clicked.connect(self._on_play_clip)
+        clip_row.addWidget(play_btn)
+        layout.addLayout(clip_row)
+
+    def _on_vol_label(self, val: int):
+        self.volume = val
+        self.vol_label.setText(f"{val}%")
+        if not self.vol_slider.isSliderDown():
+            self._on_vol_released()
+
+    def _on_vol_released(self):
+        self.command_requested.emit({
+            "type": "ComponentControl",
+            "id": "speaker",
+            "action": {
+                "type": "Configure",
+                "config": {"volume": {"U8": self.vol_slider.value()}}
+            }
+        })
+
+    def _on_beep(self):
+        self.command_requested.emit({
+            "type": "ComponentControl",
+            "id": "speaker",
+            "action": {
+                "type": "Configure",
+                "config": {
+                    "volume": {"U8": self.vol_slider.value()},
+                    "tone_hz": {"U32": 880},
+                    "duration_ms": {"U32": 250},
+                }
+            }
+        })
+
+    def _on_find_me(self):
+        self.command_requested.emit({
+            "type": "ComponentControl",
+            "id": "speaker",
+            "action": {
+                "type": "Configure",
+                "config": {
+                    "volume": {"U8": self.vol_slider.value()},
+                    "clip": {"String": "31sound_I_am_here.mp3"},
+                }
+            }
+        })
+
+    def _on_play_clip(self):
+        clip = self.clip_combo.currentData()
+        if clip:
+            self.command_requested.emit({
+                "type": "ComponentControl",
+                "id": "speaker",
+                "action": {
+                    "type": "Configure",
+                    "config": {
+                        "volume": {"U8": self.vol_slider.value()},
+                        "clip": {"String": clip},
+                    }
+                }
+            })
+
+    def _on_stop(self):
+        self.command_requested.emit({
+            "type": "ComponentControl",
+            "id": "speaker",
+            "action": {"type": "Disable"}
+        })
+
+
+class TelemetryDiagnostics(QWidget):
+    """Live hardware telemetry panel for Viomi V8 / CRL-200S diagnostics."""
+
+    # Factory Viomi V8 wheel kinematics (matches everest-server TParams & viomi-v8.toml)
+    TICKS_PER_METER = 4316.19
+    WHEEL_BASE_M = 0.2418
+    UI_UPDATE_INTERVAL_S = 0.1  # 10 Hz label refresh
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._last_enc_l = None
+        self._last_enc_r = None
+        self._last_ts_us = None
+        self._vel_linear = 0.0
+        self._vel_angular = 0.0
+        self._last_ui_refresh = 0.0
+        self._setup_ui()
+
+    def _make_badge(self, text: str, bg: str = "#333", fg: str = "#aaa") -> QLabel:
+        lbl = QLabel(text)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border-radius: 3px; "
+            f"padding: 1px 4px; font-size: 9px; font-family: monospace;"
+        )
+        return lbl
+
+    def _make_kv(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet("color: #ccc; font-size: 9px; font-family: monospace;")
+        return lbl
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        # Odometry & velocity
+        self.odom_vel_label = self._make_kv("Vel: +0.00 m/s  +0.0°/s")
+        self.odom_vel_label.setStyleSheet(
+            "color: #4CAF50; font-size: 9px; font-family: monospace; font-weight: bold;"
+        )
+        layout.addWidget(self.odom_vel_label)
+
+        self.enc_label = self._make_kv("Enc: L 0      R 0")
+        layout.addWidget(self.enc_label)
+
+        # Wheel drop (wheel_up)
+        whl_row = QHBoxLayout()
+        whl_row.setSpacing(4)
+        whl_title = QLabel("Wheel Drop:")
+        whl_title.setStyleSheet("color: #888; font-size: 9px;")
+        whl_row.addWidget(whl_title)
+        self.wheel_up_l_badge = self._make_badge("L:GND", "#2e4d30", "#81c784")
+        self.wheel_up_r_badge = self._make_badge("R:GND", "#2e4d30", "#81c784")
+        whl_row.addWidget(self.wheel_up_l_badge)
+        whl_row.addWidget(self.wheel_up_r_badge)
+        whl_row.addStretch()
+        layout.addLayout(whl_row)
+
+        # Dock IR & Magnetic Strip
+        ir_row = QHBoxLayout()
+        ir_row.setSpacing(4)
+        ir_title = QLabel("Dock IR:")
+        ir_title.setStyleSheet("color: #888; font-size: 9px;")
+        ir_row.addWidget(ir_title)
+        self.dock_ir_l_badge = self._make_badge("L:0x0")
+        self.dock_ir_r_badge = self._make_badge("R:0x0")
+        ir_row.addWidget(self.dock_ir_l_badge)
+        ir_row.addWidget(self.dock_ir_r_badge)
+        ir_row.addStretch()
+        layout.addLayout(ir_row)
+
+        mag_row = QHBoxLayout()
+        mag_row.setSpacing(4)
+        mag_title = QLabel("Mag Wall:")
+        mag_title.setStyleSheet("color: #888; font-size: 9px;")
+        mag_row.addWidget(mag_title)
+        self.mag_l_badge = self._make_badge("L:OK", "#2e4d30", "#81c784")
+        self.mag_r_badge = self._make_badge("R:OK", "#2e4d30", "#81c784")
+        mag_row.addWidget(self.mag_l_badge)
+        mag_row.addWidget(self.mag_r_badge)
+        mag_row.addStretch()
+        layout.addLayout(mag_row)
+
+        # Currents grid (mA)
+        cur_header = QLabel("Currents & Blower:")
+        cur_header.setStyleSheet("color: #888; font-size: 9px; margin-top: 2px;")
+        layout.addWidget(cur_header)
+
+        cur_grid = QGridLayout()
+        cur_grid.setSpacing(2)
+        cur_grid.setContentsMargins(0, 0, 0, 0)
+
+        self.cur_wl = self._make_kv("WhlL: -- mA")
+        self.cur_wr = self._make_kv("WhlR: -- mA")
+        self.cur_mb = self._make_kv("Main: -- mA")
+        self.cur_sb = self._make_kv("Side: -- mA")
+        self.cur_bl = self._make_kv("Blow: -- mA")
+        self.cur_bt = self._make_kv("Batt: -- mA")
+        self.blower_rpm_lbl = self._make_kv("RPM:  --")
+        self.blower_pwm_lbl = self._make_kv("PWM:  --%")
+
+        cur_grid.addWidget(self.cur_wl, 0, 0)
+        cur_grid.addWidget(self.cur_wr, 0, 1)
+        cur_grid.addWidget(self.cur_mb, 1, 0)
+        cur_grid.addWidget(self.cur_sb, 1, 1)
+        cur_grid.addWidget(self.cur_bl, 2, 0)
+        cur_grid.addWidget(self.cur_bt, 2, 1)
+        cur_grid.addWidget(self.blower_rpm_lbl, 3, 0)
+        cur_grid.addWidget(self.blower_pwm_lbl, 3, 1)
+        layout.addLayout(cur_grid)
+
+        # Temperatures & Compass
+        self.temp_label = self._make_kv("Temp: Batt --°C | CPU --°C")
+        layout.addWidget(self.temp_label)
+
+        self.compass_label = self._make_kv("Mag: --, --, --")
+        layout.addWidget(self.compass_label)
+
+    @staticmethod
+    def _signed_u16_delta(curr: int, prev: int) -> int:
+        delta = (int(curr) - int(prev)) & 0xFFFF
+        if delta >= 0x8000:
+            delta -= 0x10000
+        return delta
+
+    def compute_odometry(self, wheel_left: int, wheel_right: int, ts_us: int):
+        """Update smoothed linear (m/s) and angular (rad/s) velocity from encoder ticks."""
+        if self._last_enc_l is not None and self._last_ts_us is not None:
+            dt = (ts_us - self._last_ts_us) * 1e-6
+            if 0.002 <= dt <= 0.5:
+                dl = self._signed_u16_delta(wheel_left, self._last_enc_l) / self.TICKS_PER_METER
+                dr = self._signed_u16_delta(wheel_right, self._last_enc_r) / self.TICKS_PER_METER
+                v_l = dl / dt
+                v_r = dr / dt
+                v_lin = 0.5 * (v_l + v_r)
+                v_ang = (v_r - v_l) / self.WHEEL_BASE_M
+                # Exponential smoothing so 110Hz quantized tick rates look crisp
+                alpha = 0.25
+                self._vel_linear = (1.0 - alpha) * self._vel_linear + alpha * v_lin
+                self._vel_angular = (1.0 - alpha) * self._vel_angular + alpha * v_ang
+            elif dt > 0.5:
+                self._vel_linear = 0.0
+                self._vel_angular = 0.0
+
+        self._last_enc_l = wheel_left
+        self._last_enc_r = wheel_right
+        self._last_ts_us = ts_us
+        return self._vel_linear, self._vel_angular
+
+    def _set_badge(self, lbl: QLabel, text: str, bg: str, fg: str):
+        lbl.setText(text)
+        lbl.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border-radius: 3px; "
+            f"padding: 1px 4px; font-size: 9px; font-family: monospace;"
+        )
+
+    def update_sensors(self, data: dict):
+        wheel_l = data.get('wheel_left')
+        wheel_r = data.get('wheel_right')
+        ts_us = data.get('_timestamp_us')
+        if wheel_l is not None and wheel_r is not None and ts_us:
+            self.compute_odometry(wheel_l, wheel_r, ts_us)
+
+        now = time.monotonic()
+        if now - self._last_ui_refresh < self.UI_UPDATE_INTERVAL_S:
+            return
+        self._last_ui_refresh = now
+
+        # Odometry & encoders
+        ang_deg = math.degrees(self._vel_angular)
+        self.odom_vel_label.setText(f"Vel: {self._vel_linear:+.2f} m/s  {ang_deg:+.1f}°/s")
+        if wheel_l is not None and wheel_r is not None:
+            self.enc_label.setText(f"Enc: L {int(wheel_l):<6d} R {int(wheel_r):<6d}")
+
+        # Wheel drop
+        if 'wheel_up_left' in data:
+            up = bool(data['wheel_up_left'])
+            self._set_badge(
+                self.wheel_up_l_badge,
+                "L:AIR" if up else "L:GND",
+                "#7f1d1d" if up else "#2e4d30",
+                "#fca5a5" if up else "#81c784",
+            )
+        if 'wheel_up_right' in data:
+            up = bool(data['wheel_up_right'])
+            self._set_badge(
+                self.wheel_up_r_badge,
+                "R:AIR" if up else "R:GND",
+                "#7f1d1d" if up else "#2e4d30",
+                "#fca5a5" if up else "#81c784",
+            )
+
+        # Dock IR
+        if 'dock_ir_left' in data:
+            val = int(data['dock_ir_left'])
+            self._set_badge(
+                self.dock_ir_l_badge,
+                f"L:0x{val:X}",
+                "#006064" if val else "#333",
+                "#80deea" if val else "#888",
+            )
+        if 'dock_ir_right' in data:
+            val = int(data['dock_ir_right'])
+            self._set_badge(
+                self.dock_ir_r_badge,
+                f"R:0x{val:X}",
+                "#006064" if val else "#333",
+                "#80deea" if val else "#888",
+            )
+
+        # Magnetic strip
+        if 'mag_left' in data:
+            hit = bool(data['mag_left'])
+            self._set_badge(
+                self.mag_l_badge,
+                "L:STRIP" if hit else "L:OK",
+                "#e65100" if hit else "#2e4d30",
+                "#fff3e0" if hit else "#81c784",
+            )
+        if 'mag_right' in data:
+            hit = bool(data['mag_right'])
+            self._set_badge(
+                self.mag_r_badge,
+                "R:STRIP" if hit else "R:OK",
+                "#e65100" if hit else "#2e4d30",
+                "#fff3e0" if hit else "#81c784",
+            )
+
+        # Currents & blower
+        if 'wheel_left_current_ma' in data:
+            self.cur_wl.setText(f"WhlL: {int(data['wheel_left_current_ma']):>4d} mA")
+        if 'wheel_right_current_ma' in data:
+            self.cur_wr.setText(f"WhlR: {int(data['wheel_right_current_ma']):>4d} mA")
+        if 'main_brush_current_ma' in data:
+            self.cur_mb.setText(f"Main: {int(data['main_brush_current_ma']):>4d} mA")
+        if 'side_brush_current_ma' in data:
+            self.cur_sb.setText(f"Side: {int(data['side_brush_current_ma']):>4d} mA")
+        if 'blower_current_ma' in data:
+            raw_bl = int(data['blower_current_ma'])
+            rpm = int(data.get('blower_rpm', 0))
+            if rpm == 0 and raw_bl > 2000:
+                self.cur_bl.setText("Blow:  OFF")
+                self.cur_bl.setStyleSheet("color: #777; font-size: 9px; font-family: monospace;")
+            else:
+                self.cur_bl.setText(f"Blow: {raw_bl:>4d} mA")
+                self.cur_bl.setStyleSheet("color: #ccc; font-size: 9px; font-family: monospace;")
+        if 'battery_current_ma' in data:
+            self.cur_bt.setText(f"Batt: {data['battery_current_ma']:>4.0f} mA")
+        if 'blower_rpm' in data:
+            self.blower_rpm_lbl.setText(f"RPM:  {int(data['blower_rpm']):>5d}")
+        if 'blower_pwm_fb' in data:
+            self.blower_pwm_lbl.setText(f"PWM:  {int(data['blower_pwm_fb']):>3d}%")
+
+        # Temperatures
+        batt_t = data.get('battery_temp_c')
+        cpu_t = data.get('cpu_temp_c')
+        if batt_t is not None or cpu_t is not None:
+            b_str = f"{int(batt_t)}°C" if batt_t is not None else "--°C"
+            c_str = f"{float(cpu_t):.0f}°C" if cpu_t is not None else "--°C"
+            max_t = max([t for t in (batt_t, cpu_t) if t is not None], default=0)
+            color = "#ff6b6b" if max_t >= 65 else ("#FFC107" if max_t >= 50 else "#ccc")
+            self.temp_label.setText(f"Temp: Batt {b_str} | CPU {c_str}")
+            self.temp_label.setStyleSheet(f"color: {color}; font-size: 9px; font-family: monospace;")
+
+        # Compass / Magnetometer
+        if 'mag_x' in data and 'mag_y' in data and 'mag_z' in data:
+            valid = bool(data.get('compass_valid', False))
+            color = "#80deea" if valid else "#777"
+            self.compass_label.setText(
+                f"Mag: {data['mag_x']:+.2f}, {data['mag_y']:+.2f}, {data['mag_z']:+.2f}"
+            )
+            self.compass_label.setStyleSheet(f"color: {color}; font-size: 9px; font-family: monospace;")
+
+
 class CliffIRControl(QWidget):
     """Cliff IR sensor control."""
 
@@ -105,7 +672,7 @@ class CliffIRControl(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.enabled = False
+        self.enabled = True  # Matches GD32 init (CMD 0x78=1)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -117,9 +684,11 @@ class CliffIRControl(QWidget):
         title.setStyleSheet("color: #aaa;")
         layout.addWidget(title)
 
-        self.toggle_btn = QPushButton("OFF")
+        self.toggle_btn = QPushButton("ON")
         self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(True)
         self.toggle_btn.setFixedWidth(45)
+        self.toggle_btn.setFocusPolicy(Qt.NoFocus)
         self.toggle_btn.clicked.connect(self._on_toggle)
         self._update_toggle_style()
         layout.addWidget(self.toggle_btn)
@@ -141,6 +710,7 @@ class CliffIRControl(QWidget):
 
         self.set_btn = QPushButton("Set")
         self.set_btn.setFixedWidth(35)
+        self.set_btn.setFocusPolicy(Qt.NoFocus)
         self.set_btn.setStyleSheet("background-color: #555; color: #e0e0e0;")
         self.set_btn.clicked.connect(self._on_set_direction)
         layout.addWidget(self.set_btn)
@@ -303,8 +873,17 @@ class DustboxStatus(QWidget):
         speed = float(self.water_pump_speed) if self.water_pump_enabled else 0.0
         self.water_pump_changed.emit(speed)
 
-    def update_status(self, attached: bool, dustbox_type: str = None, water_level: int = None):
-        if attached:
+    def update_status(
+        self,
+        attached: bool,
+        dustbox_type: str = None,
+        water_level: int = None,
+        waterbox_attached: bool = False,
+        mop_attached: bool = False,
+        water_pump_level: int = None,
+    ):
+        any_box = attached or waterbox_attached
+        if any_box:
             self.status_label.setText("Present")
             self.status_label.setStyleSheet("color: #e0e0e0;")
             self.status_dot.setStyleSheet("background-color: #4CAF50; border-radius: 5px;")
@@ -313,25 +892,31 @@ class DustboxStatus(QWidget):
             self.status_label.setStyleSheet("color: #ff6b6b;")
             self.status_dot.setStyleSheet("background-color: #f44336; border-radius: 5px;")
 
-        if water_level is not None and water_level > 0:
+        if (attached and waterbox_attached) or (water_level is not None and water_level > 0):
             self.is_2in1 = True
 
-        if self.is_2in1:
-            self.type_label.setText("2-in-1")
-        elif dustbox_type == "dry":
-            self.type_label.setText("Dry")
-        else:
-            self.type_label.setText("")
+        tags = []
+        if attached and waterbox_attached:
+            tags.append("2-in-1")
+        elif waterbox_attached:
+            tags.append("Water")
+        elif attached:
+            tags.append("2-in-1" if self.is_2in1 else "Dust")
+        if mop_attached:
+            tags.append("+Mop")
+        self.type_label.setText(" ".join(tags))
 
-        self.water_row.setVisible(attached)
-        self.pump_row.setVisible(attached)
+        self.water_row.setVisible(any_box)
+        self.pump_row.setVisible(any_box)
 
         if water_level is not None and water_level > 0:
-            self.water_label.setText(f"Tank: {water_level}%")
+            gear_txt = f" (G{water_pump_level})" if water_pump_level else ""
+            self.water_label.setText(f"Tank: {water_level}%{gear_txt}")
             self.water_label.setStyleSheet("color: #00BCD4;")
             self.water_dot.setStyleSheet("background-color: #00BCD4; border-radius: 5px;")
         else:
-            self.water_label.setText("Tank: --")
+            gear_txt = f" (G{water_pump_level})" if water_pump_level else ""
+            self.water_label.setText(f"Tank: --{gear_txt}")
             self.water_label.setStyleSheet("color: #777;")
             self.water_dot.setStyleSheet("background-color: #666; border-radius: 5px;")
 
@@ -797,7 +1382,7 @@ class ControlPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(250)
+        self.setFixedWidth(280)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -818,7 +1403,7 @@ class ControlPanel(QWidget):
         """)
 
         content = QWidget()
-        content.setFixedWidth(242)
+        content.setFixedWidth(270)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(6)
@@ -848,18 +1433,33 @@ class ControlPanel(QWidget):
         self.sensors_group = CollapsibleGroup("Sensors")
         self.lidar_control = LidarControl()
         self.lidar_control.lidar_toggled.connect(self._on_lidar_toggled)
+        self.lidar_control.pwm_changed.connect(self._on_lidar_pwm_changed)
         self.sensors_group.add_widget(self.lidar_control)
 
         self.cliff_ir_control = CliffIRControl()
         self.cliff_ir_control.command_requested.connect(self._forward_command)
         self.sensors_group.add_widget(self.cliff_ir_control)
+
+        self.sensor_power_control = SensorPowerControl()
+        self.sensor_power_control.command_requested.connect(self._forward_command)
+        self.sensors_group.add_widget(self.sensor_power_control)
         layout.addWidget(self.sensors_group)
+
+        # === Diagnostics & Telemetry ===
+        self.diagnostics_group = CollapsibleGroup("Diagnostics & Telemetry")
+        self.diagnostics = TelemetryDiagnostics()
+        self.diagnostics_group.add_widget(self.diagnostics)
+        layout.addWidget(self.diagnostics_group)
 
         # === System ===
         self.system_group = CollapsibleGroup("System")
         self.led_ctrl = LEDControl()
         self.led_ctrl.command_changed.connect(self._on_led_command)
         self.system_group.add_widget(self.led_ctrl)
+
+        self.speaker_ctrl = SpeakerControl()
+        self.speaker_ctrl.command_requested.connect(self._forward_command)
+        self.system_group.add_widget(self.speaker_ctrl)
         layout.addWidget(self.system_group)
 
         # === Calibration ===
@@ -926,6 +1526,16 @@ class ControlPanel(QWidget):
             "action": {"type": action}
         })
 
+    def _on_lidar_pwm_changed(self, pwm: int):
+        self.command_requested.emit({
+            "type": "ComponentControl",
+            "id": "lidar",
+            "action": {
+                "type": "Configure",
+                "config": {"pwm": {"U8": int(pwm)}}
+            }
+        })
+
     def _on_velocity_changed(self, linear: float, angular: float):
         self.command_requested.emit({
             "type": "ComponentControl",
@@ -956,9 +1566,24 @@ class ControlPanel(QWidget):
 
     def update_sensors(self, data: dict):
         dustbox_attached = data.get('dustbox_attached', True)
+        waterbox_attached = data.get('waterbox_attached', False)
+        mop_attached = data.get('mop_attached', False)
         water_level = data.get('water_tank_level', None)
-        dustbox_type = "2in1" if water_level and water_level > 0 else None
-        self.dustbox_status.update_status(dustbox_attached, dustbox_type, water_level)
+        water_pump_level = data.get('water_pump_level', None)
+        dustbox_type = "2in1" if (water_level and water_level > 0) or (dustbox_attached and waterbox_attached) else None
+        self.dustbox_status.update_status(
+            dustbox_attached,
+            dustbox_type,
+            water_level,
+            waterbox_attached=waterbox_attached,
+            mop_attached=mop_attached,
+            water_pump_level=water_pump_level,
+        )
+
+        if 'sensor_power_on' in data:
+            self.sensor_power_control.update_state(bool(data['sensor_power_on']))
+
+        self.diagnostics.update_sensors(data)
 
         if 'scan' in data:
             self.lidar_control.update_status(True)

@@ -42,6 +42,7 @@ COLORS = {
     'lidar_spinner_active': (0.3, 0.9, 1.0, 1.0),
     'wheel': (0.25, 0.25, 0.25, 1.0),
     'wheel_moving': (0.3, 0.75, 0.3, 1.0),
+    'wheel_lifted': (1.0, 0.25, 0.15, 1.0),
     'brush_off': (0.6, 0.4, 0.2, 0.8),
     'brush_spinning': (1.0, 0.5, 0.2, 1.0),
     'side_brush': (0.7, 0.7, 0.7, 1.0),
@@ -784,17 +785,23 @@ class Robot3DView(QWidget):
                 wheel_moving = True
             self.last_wheel_right = wheel_right
 
-        # Update wheel colors based on movement
-        if wheel_moving:
-            if 'wheel_left' in self.gl_items:
-                self.gl_items['wheel_left'].setData(color=COLORS['wheel_moving'])
-            if 'wheel_right' in self.gl_items:
-                self.gl_items['wheel_right'].setData(color=COLORS['wheel_moving'])
-        else:
-            if 'wheel_left' in self.gl_items:
-                self.gl_items['wheel_left'].setData(color=COLORS['wheel'])
-            if 'wheel_right' in self.gl_items:
-                self.gl_items['wheel_right'].setData(color=COLORS['wheel'])
+        # Update wheel colors based on wheel drop (highest priority) or movement
+        wheel_up_left = bool(self.sensor_data.get('wheel_up_left', False))
+        wheel_up_right = bool(self.sensor_data.get('wheel_up_right', False))
+        if 'wheel_left' in self.gl_items:
+            left_color = (
+                COLORS['wheel_lifted']
+                if wheel_up_left
+                else (COLORS['wheel_moving'] if wheel_moving else COLORS['wheel'])
+            )
+            self.gl_items['wheel_left'].setData(color=left_color)
+        if 'wheel_right' in self.gl_items:
+            right_color = (
+                COLORS['wheel_lifted']
+                if wheel_up_right
+                else (COLORS['wheel_moving'] if wheel_moving else COLORS['wheel'])
+            )
+            self.gl_items['wheel_right'].setData(color=right_color)
 
         # Update brush/fan rotation from actuator speeds
         side_speed = self.actuator_speeds.get('side_brush', 0)
@@ -983,9 +990,13 @@ class Robot3DView(QWidget):
                 f"color: {color}; font-size: 18px; font-weight: bold; background: transparent;"
             )
 
-        # Update voltage label
+        # Update voltage (+ battery temperature if reported) label
         if hasattr(self, 'battery_voltage_label'):
-            self.battery_voltage_label.setText(f"{voltage:.1f}V")
+            batt_temp = self.sensor_data.get('battery_temp_c')
+            if batt_temp is not None:
+                self.battery_voltage_label.setText(f"{voltage:.1f}V {int(batt_temp)}°C")
+            else:
+                self.battery_voltage_label.setText(f"{voltage:.1f}V")
 
         # Update charging indicator with animation
         if hasattr(self, 'charging_indicator'):
@@ -1060,7 +1071,8 @@ class Robot3DView(QWidget):
             self.lidar_overlay.update_scan(points)
 
     def update_orientation(self, gyro_x: int, gyro_y: int, gyro_z: int,
-                           tilt_x: int, tilt_y: int, tilt_z: int):
+                           tilt_x: int, tilt_y: int, tilt_z: int,
+                           timestamp_us: int | None = None):
         """
         Update orientation from IMU data.
 
@@ -1072,13 +1084,15 @@ class Robot3DView(QWidget):
             gyro_y: Pitch rate (Y axis rotation) - ROS REP-103 frame
             gyro_z: Yaw rate (Z axis rotation, CCW positive) - ROS REP-103 frame
             tilt_x, tilt_y, tilt_z: LP-filtered gravity vector
+            timestamp_us: Optional sensor packet timestamp in microseconds
 
         Note: SangamIO transforms raw IMU axes to ROS REP-103 convention before
         streaming, so the input data is already in standard robot frame.
         """
         roll, pitch, yaw = self.imu_processor.process(
             gyro_x, gyro_y, gyro_z,
-            tilt_x, tilt_y, tilt_z
+            tilt_x, tilt_y, tilt_z,
+            timestamp_us=timestamp_us
         )
 
         # Always apply IMU transform for smooth updates

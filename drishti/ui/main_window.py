@@ -5,7 +5,7 @@ Full-screen 3D wireframe robot visualization with real-time sensor overlays
 and IMU-based orientation display. Connects to SangamIO for raw sensor data.
 """
 
-from PyQt5.QtCore import Qt, pyqtSlot, QEvent
+from PyQt5.QtCore import Qt, pyqtSlot, QEvent, QTimer
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QStatusBar
 )
@@ -39,6 +39,11 @@ class MainWindow(QMainWindow):
         self.angular_velocity = 0.0
         self.motor_enabled = False
         self.pressed_keys = set()  # Track currently pressed arrow keys for combinations
+
+        # Re-send non-zero drive velocity every 150ms so SangamIO drive watchdog stays fed
+        self._drive_keepalive_timer = QTimer(self)
+        self._drive_keepalive_timer.setInterval(150)
+        self._drive_keepalive_timer.timeout.connect(self._on_drive_keepalive)
 
         # Initialize UI
         self.setWindowTitle(f"Drishti Sensor - CRL-200S ({robot_ip})")
@@ -135,16 +140,16 @@ class MainWindow(QMainWindow):
         if scan_data:
             self.robot_3d_view.update_lidar_scan(scan_data)
 
-        # Forward IMU data to 3D view for orientation
-        imu_keys = ['gyro_x', 'gyro_y', 'gyro_z', 'tilt_x', 'tilt_y', 'tilt_z']
-        if all(k in data for k in imu_keys):
-            self.robot_3d_view.update_orientation(
-                data['gyro_x'], data['gyro_y'], data['gyro_z'],
-                data['tilt_x'], data['tilt_y'], data['tilt_z']
-            )
-        else:
-            # Debug: log which keys are missing (once)
-            if not hasattr(self, '_imu_missing_logged'):
+        # Forward IMU data to 3D view for orientation (sensor_status packets only)
+        if data.get('_group_id') == 'sensor_status':
+            imu_keys = ['gyro_x', 'gyro_y', 'gyro_z', 'tilt_x', 'tilt_y', 'tilt_z']
+            if all(k in data for k in imu_keys):
+                self.robot_3d_view.update_orientation(
+                    data['gyro_x'], data['gyro_y'], data['gyro_z'],
+                    data['tilt_x'], data['tilt_y'], data['tilt_z'],
+                    timestamp_us=data.get('_timestamp_us')
+                )
+            elif not hasattr(self, '_imu_missing_logged'):
                 self._imu_missing_logged = True
                 missing = [k for k in imu_keys if k not in data]
                 logger.warning(f"IMU keys missing from data: {missing}. Available keys: {list(data.keys())}")
@@ -166,7 +171,7 @@ class MainWindow(QMainWindow):
 
         # Handle ComponentControl commands
         if cmd_type == 'ComponentControl':
-            # Handle lidar enable/disable
+            # Handle lidar enable/disable/configure
             if component_id == 'lidar':
                 if action_type == 'Enable':
                     self.lidar_enabled = True
@@ -176,16 +181,61 @@ class MainWindow(QMainWindow):
                     self.lidar_enabled = False
                     self.robot_3d_view.set_lidar_enabled(False)
                     self.status_bar.showMessage("Lidar DISABLED", 2000)
+                elif action_type == 'Configure':
+                    cfg = action.get('config', {})
+                    pwm_val = cfg.get('pwm', {})
+                    pwm = pwm_val.get('U8', pwm_val) if isinstance(pwm_val, dict) else pwm_val
+                    self.status_bar.showMessage(f"Lidar PWM: {pwm}%", 2000)
                 return
 
-            # Handle drive enable/disable
+            # Handle 5V peripheral rail power
+            if component_id == 'sensor_power':
+                state = "ON" if action_type == 'Enable' else "OFF"
+                self.status_bar.showMessage(f"5V Sensor Rail {state}", 2000)
+                return
+
+            # Handle speaker control
+            if component_id == 'speaker':
+                if action_type == 'Disable':
+                    self.status_bar.showMessage("Speaker STOPPED", 1500)
+                elif action_type == 'Configure':
+                    cfg = action.get('config', {})
+                    if 'clip' in cfg:
+                        clip_val = cfg['clip']
+                        clip = clip_val.get('String', clip_val) if isinstance(clip_val, dict) else clip_val
+                        self.status_bar.showMessage(f"Speaker: {clip}", 2000)
+                    elif 'tone_hz' in cfg:
+                        self.status_bar.showMessage("Speaker: Beep", 1500)
+                    elif 'volume' in cfg:
+                        vol_val = cfg['volume']
+                        vol = vol_val.get('U8', vol_val) if isinstance(vol_val, dict) else vol_val
+                        self.status_bar.showMessage(f"Speaker Volume: {vol}%", 1500)
+                else:
+                    self.status_bar.showMessage(f"Speaker: {action_type}", 1500)
+                return
+
+            # Handle drive enable/disable/configure/reset
             if component_id == 'drive':
                 if action_type == 'Enable':
                     self.motor_enabled = True
                     self.status_bar.showMessage("Drive ENABLED", 2000)
-                elif action_type == 'Disable':
+                elif action_type in ('Disable', 'Reset'):
                     self.motor_enabled = False
-                    self.status_bar.showMessage("Drive DISABLED", 2000)
+                    self.control_panel.set_motor_enabled(False)
+                    self.pressed_keys.clear()
+                    self.linear_velocity = 0.0
+                    self.angular_velocity = 0.0
+                    self._drive_keepalive_timer.stop()
+                    self.status_bar.showMessage(
+                        "Drive DISABLED" if action_type == 'Disable' else "E-STOP", 2000
+                    )
+                elif action_type == 'Configure':
+                    cfg = action.get('config', {})
+                    lin = cfg.get('linear', {}).get('F32', 0.0) if isinstance(cfg.get('linear'), dict) else 0.0
+                    ang = cfg.get('angular', {}).get('F32', 0.0) if isinstance(cfg.get('angular'), dict) else 0.0
+                    self.linear_velocity = float(lin)
+                    self.angular_velocity = float(ang)
+                    self._sync_drive_keepalive()
                 return
 
             # Handle actuator commands (vacuum, main_brush, side_brush)
@@ -339,6 +389,7 @@ class MainWindow(QMainWindow):
                 self.pressed_keys.clear()
                 self.linear_velocity = 0.0
                 self.angular_velocity = 0.0
+                self._drive_keepalive_timer.stop()
                 self._send_command({
                     "type": "ComponentControl",
                     "id": "drive",
@@ -360,6 +411,9 @@ class MainWindow(QMainWindow):
             self.pressed_keys.clear()
             self.linear_velocity = 0.0
             self.angular_velocity = 0.0
+            self._drive_keepalive_timer.stop()
+            self.motor_enabled = False
+            self.control_panel.set_motor_enabled(False)
             self._send_command({
                 "type": "ComponentControl",
                 "id": "drive",
@@ -411,6 +465,24 @@ class MainWindow(QMainWindow):
         self.linear_velocity = linear
         self.angular_velocity = angular
         self._send_velocity()
+        self._sync_drive_keepalive()
+
+    def _sync_drive_keepalive(self):
+        """Start keepalive timer while non-zero velocity is commanded, stop otherwise."""
+        nonzero = abs(self.linear_velocity) > 1e-6 or abs(self.angular_velocity) > 1e-6
+        if self.motor_enabled and nonzero:
+            if not self._drive_keepalive_timer.isActive():
+                self._drive_keepalive_timer.start()
+        else:
+            self._drive_keepalive_timer.stop()
+
+    def _on_drive_keepalive(self):
+        """Feed SangamIO drive watchdog while holding keys or on-screen buttons."""
+        nonzero = abs(self.linear_velocity) > 1e-6 or abs(self.angular_velocity) > 1e-6
+        if self.motor_enabled and nonzero:
+            self._send_velocity()
+        else:
+            self._drive_keepalive_timer.stop()
 
     def _send_velocity(self):
         """Send current velocity to robot using ComponentControl protocol."""
@@ -439,8 +511,24 @@ class MainWindow(QMainWindow):
         else:
             self.status_bar.showMessage("Command failed: no connection", 3000)
 
+    def changeEvent(self, event):
+        """Zero wheel velocity immediately if the window loses focus while holding keys."""
+        if event.type() == QEvent.WindowDeactivate and (
+            self.pressed_keys
+            or abs(self.linear_velocity) > 1e-6
+            or abs(self.angular_velocity) > 1e-6
+        ):
+            self.pressed_keys.clear()
+            self.linear_velocity = 0.0
+            self.angular_velocity = 0.0
+            self._drive_keepalive_timer.stop()
+            if self.motor_enabled:
+                self._send_velocity()
+        super().changeEvent(event)
+
     def closeEvent(self, event):
         """Handle window close event."""
+        self._drive_keepalive_timer.stop()
         if self.telemetry_thread:
             self.telemetry_thread.stop()
         event.accept()
