@@ -379,7 +379,19 @@ impl DeviceDriver for MockDriver {
                                 self.shared_state.angular_vel.store(0.0, Ordering::Relaxed);
                                 log::debug!("Drive disabled (wheel motors off)");
                             }
-                            _ => {}
+                            crate::core::types::ComponentAction::Reset { .. } => {
+                                self.shared_state
+                                    .components
+                                    .wheel_motor_enabled
+                                    .store(false, Ordering::Relaxed);
+                                self.shared_state
+                                    .components
+                                    .lidar_enabled
+                                    .store(false, Ordering::Relaxed);
+                                self.shared_state.linear_vel.store(0.0, Ordering::Relaxed);
+                                self.shared_state.angular_vel.store(0.0, Ordering::Relaxed);
+                                log::warn!("Mock drive emergency stop (Reset)");
+                            }
                         }
                     }
                     "lidar" => {
@@ -552,7 +564,7 @@ fn simulation_loop(
                 SensorValue::Bool(*cliff_states.get("right_side").unwrap_or(&false)),
             );
 
-            // Battery (fixed)
+            // Battery (fixed + simulated diagnostics)
             status.set(
                 "battery_voltage",
                 SensorValue::F32(config.sensors.battery.voltage),
@@ -561,16 +573,47 @@ fn simulation_loop(
                 "battery_level",
                 SensorValue::U8(config.sensors.battery.level),
             );
+            status.set("battery_temp_c", SensorValue::I8(28));
+            status.set("cpu_temp_c", SensorValue::F32(41.0));
             status.set(
                 "is_charging",
                 SensorValue::Bool(config.sensors.battery.is_charging),
             );
 
-            // Other sensors (fixed)
+            // Other sensors & extended Viomi V8 diagnostics
+            status.set("wheel_up_left", SensorValue::Bool(false));
+            status.set("wheel_up_right", SensorValue::Bool(false));
             status.set(
                 "dustbox_attached",
                 SensorValue::Bool(config.sensors.dustbox_attached),
             );
+            status.set("mop_attached", SensorValue::Bool(false));
+            status.set("waterbox_attached", SensorValue::Bool(false));
+            status.set("water_tank_level", SensorValue::U8(0));
+            status.set("mag_left", SensorValue::Bool(false));
+            status.set("mag_right", SensorValue::Bool(false));
+            status.set("dock_ir_left", SensorValue::U8(0));
+            status.set("dock_ir_right", SensorValue::U8(0));
+            status.set("sensor_power_on", SensorValue::Bool(true));
+            status.set("motor_mode_state", SensorValue::U8(2));
+            status.set("water_pump_level", SensorValue::U8(0));
+            status.set("blower_pwm_fb", SensorValue::U8(0));
+            status.set("blower_rpm", SensorValue::U16(0));
+            let wl_ma = (left_vel.abs() * 600.0) as u16;
+            let wr_ma = (right_vel.abs() * 600.0) as u16;
+            status.set("wheel_left_current_ma", SensorValue::U16(wl_ma));
+            status.set("wheel_right_current_ma", SensorValue::U16(wr_ma));
+            status.set("side_brush_current_ma", SensorValue::U16(0));
+            status.set("main_brush_current_ma", SensorValue::U16(0));
+            status.set("blower_current_ma", SensorValue::U16(0));
+            status.set(
+                "battery_current_ma",
+                SensorValue::F32(350.0 + f32::from(wl_ma) + f32::from(wr_ma)),
+            );
+            status.set("compass_valid", SensorValue::Bool(true));
+            status.set("mag_x", SensorValue::F32(0.25));
+            status.set("mag_y", SensorValue::F32(-0.10));
+            status.set("mag_z", SensorValue::F32(0.45));
             status.set(
                 "is_dock_connected",
                 SensorValue::Bool(config.sensors.dock_connected),
@@ -579,6 +622,7 @@ fn simulation_loop(
                 "start_button",
                 SensorValue::U16(config.sensors.start_button),
             );
+            status.set("point_button", SensorValue::U16(0));
             status.set("dock_button", SensorValue::U16(config.sensors.dock_button));
 
             status.touch();

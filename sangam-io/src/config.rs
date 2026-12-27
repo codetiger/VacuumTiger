@@ -363,10 +363,37 @@ pub struct HardwareConfig {
     /// **Optional**: Yes (defaults to CRL-200S values)
     #[serde(default)]
     pub lidar_mounting: LidarMountingConfig,
+
+    /// GD32 motor control mode (`1` = direct wheel speed `0x67` without LiDAR, `2` = navigation `0x66` + LiDAR).
+    ///
+    /// On Viomi V8 (GD32 `2.0.1_19082727`), Mode `2` (`0x65 = 0x02`) enables BOTH the Delta-2D LiDAR
+    /// and calibrated differential drive (`CMD 0x66`), whereas Mode `1` disables the LiDAR motor.
+    #[serde(default = "default_motor_mode")]
+    pub motor_mode: u8,
+
+    /// Distance between left and right drive wheels in meters (stock `everest-server` `TParams`: `0.2418`).
+    #[serde(default = "default_crl200s_wheel_base_m")]
+    pub wheel_base_m: f32,
+
+    /// Conversion from wheel linear speed (m/s) to GD32 ticks/sec (stock `everest-server`: `4316.19`).
+    #[serde(default = "default_crl200s_wheel_speed_scale")]
+    pub wheel_speed_scale: f32,
 }
 
 fn default_lidar_pwm() -> u8 {
     60
+}
+
+fn default_motor_mode() -> u8 {
+    2
+}
+
+fn default_crl200s_wheel_base_m() -> f32 {
+    0.2418
+}
+
+fn default_crl200s_wheel_speed_scale() -> f32 {
+    4316.19
 }
 
 /// Roborock S5 Max hardware configuration.
@@ -601,6 +628,25 @@ impl Config {
                         MIN_HEARTBEAT_INTERVAL_MS, MAX_HEARTBEAT_INTERVAL_MS, interval
                     )));
                 }
+
+                if hardware.motor_mode != 1 && hardware.motor_mode != 2 {
+                    return Err(Error::Config(format!(
+                        "device.hardware.motor_mode must be 1 or 2 (got {})",
+                        hardware.motor_mode
+                    )));
+                }
+
+                if !hardware.wheel_base_m.is_finite() || hardware.wheel_base_m <= 0.0 {
+                    return Err(Error::Config(
+                        "device.hardware.wheel_base_m must be finite and positive".to_string(),
+                    ));
+                }
+
+                if !hardware.wheel_speed_scale.is_finite() || hardware.wheel_speed_scale <= 0.0 {
+                    return Err(Error::Config(
+                        "device.hardware.wheel_speed_scale must be finite and positive".to_string(),
+                    ));
+                }
             }
             "roborock_s5max" => {
                 let hardware = self.device.roborock_s5max.as_ref().ok_or_else(|| {
@@ -773,5 +819,69 @@ wheel_mm_per_tick = 0.0
         ));
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("wheel_mm_per_tick must be finite and positive"));
+    }
+
+    #[test]
+    fn crl200s_motor_mode_defaults_and_validation() {
+        let default_cfg = parse(&format!(
+            r#"
+[device]
+type = "crl200s"
+name = "CRL-200S"
+
+[device.hardware]
+gd32_port = "/dev/ttyS3"
+lidar_port = "/dev/ttyS1"
+heartbeat_interval_ms = 20
+{NETWORK}
+"#
+        ));
+        default_cfg.validate().unwrap();
+        let hw = default_cfg.device.hardware.unwrap();
+        assert_eq!(hw.motor_mode, 2);
+        assert_eq!(hw.wheel_base_m, 0.2418);
+        assert_eq!(hw.wheel_speed_scale, 4316.19);
+
+        let mode1_cfg = parse(&format!(
+            r#"
+[device]
+type = "crl200s"
+name = "Viomi V8"
+
+[device.hardware]
+gd32_port = "/dev/ttyS3"
+lidar_port = "/dev/ttyS1"
+heartbeat_interval_ms = 20
+motor_mode = 1
+wheel_base_m = 0.2415
+wheel_speed_scale = 4316.0
+{NETWORK}
+"#
+        ));
+        mode1_cfg.validate().unwrap();
+        let hw = mode1_cfg.device.hardware.unwrap();
+        assert_eq!(hw.motor_mode, 1);
+
+        let bad_cfg = parse(&format!(
+            r#"
+[device]
+type = "crl200s"
+name = "Bad"
+
+[device.hardware]
+gd32_port = "/dev/ttyS3"
+lidar_port = "/dev/ttyS1"
+heartbeat_interval_ms = 20
+motor_mode = 3
+{NETWORK}
+"#
+        ));
+        assert!(
+            bad_cfg
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("motor_mode must be 1 or 2")
+        );
     }
 }

@@ -38,6 +38,7 @@
 //! for the complete dispatch table.
 
 use super::packet::{TxPacket, protocol_sync_packet};
+use super::speaker;
 use super::state::ComponentState;
 use crate::core::types::{Command, ComponentAction, SensorValue};
 use crate::error::{Error, Result};
@@ -48,12 +49,6 @@ use std::sync::{Arc, Mutex};
 // ============================================================================
 // Constants
 // ============================================================================
-
-/// Conversion factor from m/s or rad/s to GD32 velocity units.
-///
-/// Empirically calibrated: commanded 0.35 rad/s resulted in 0.669 rad/s actual,
-/// so the correction factor is 1000 / 1.91 ≈ 523.
-const VELOCITY_TO_DEVICE_UNITS: f32 = 523.0;
 
 /// Default IMU calibration payload observed in R2D logs
 const IMU_DEFAULT_PAYLOAD: [u8; 4] = [0x10, 0x0E, 0x00, 0x00];
@@ -85,6 +80,10 @@ const ID_IMU: &str = "imu";
 const ID_COMPASS: &str = "compass";
 /// Cliff IR sensor enable/direction
 const ID_CLIFF_IR: &str = "cliff_ir";
+/// 5V peripheral/sensor rail power control (CMD 0x9D)
+const ID_SENSOR_POWER: &str = "sensor_power";
+/// Onboard speaker via Linux ALSA (amixer / aplay / tinyplayer)
+const ID_SPEAKER: &str = "speaker";
 /// A33 main board power control (WARNING: affects daemon!)
 const ID_MAIN_BOARD: &str = "main_board";
 /// Charger power rail control
@@ -170,6 +169,7 @@ fn emergency_stop(
 
     // Clear all component states first
     component_state.clear_all();
+    speaker::stop_playback();
 
     // Send all component stop commands BEFORE motor velocity
     let mut port_guard = port
@@ -195,11 +195,13 @@ fn emergency_stop(
     pkt.set_lidar_power(false);
     let _ = pkt.send_to(&mut *port_guard);
 
-    // Stop motors
+    // Stop motors (both Mode 1 0x67 and Mode 2 0x66)
+    pkt.set_motor_speed(0, 0);
+    let _ = pkt.send_to(&mut *port_guard);
     pkt.set_velocity(0, 0);
     let _ = pkt.send_to(&mut *port_guard);
 
-    // Exit navigation mode
+    // Exit active motor mode
     pkt.set_motor_mode(0x00);
     let _ = pkt.send_to(&mut *port_guard);
 
@@ -317,6 +319,12 @@ fn handle_component_control(
         // === CLIFF IR ===
         ID_CLIFF_IR => handle_cliff_ir(port, pkt, action),
 
+        // === 5V SENSOR RAIL POWER ===
+        ID_SENSOR_POWER => handle_sensor_power(port, pkt, action),
+
+        // === SPEAKER (Linux ALSA) ===
+        ID_SPEAKER => speaker::handle_speaker(action),
+
         // === POWER MANAGEMENT ===
         ID_MAIN_BOARD => handle_main_board(port, pkt, action),
         ID_CHARGER => handle_charger(port, pkt, action),
@@ -343,7 +351,7 @@ fn handle_drive(
 ) -> Result<()> {
     match action {
         ComponentAction::Enable { config } => {
-            // Enable motor with mode (default 0x02 nav mode)
+            // Enable motor with configured default mode (0x01 or 0x02) unless explicitly overridden
             // Handle both U8 and U32 (protobuf sends U8 as U32)
             let mode = config
                 .as_ref()
@@ -353,7 +361,7 @@ fn handle_drive(
                     SensorValue::U32(m) => Some(*m as u8),
                     _ => None,
                 })
-                .unwrap_or(0x02);
+                .unwrap_or(component_state.motor_mode);
             log::debug!("Drive enable (mode 0x{:02X})", mode);
             component_state
                 .wheel_motor_enabled
@@ -362,18 +370,31 @@ fn handle_drive(
             send_packet(port, pkt)
         }
         ComponentAction::Disable { .. } => {
-            // Stop: zero velocity and set mode 0x00
-            log::debug!("Drive disable (stop + mode 0x00)");
+            // Stop wheels immediately; keep active motor mode if other components (e.g., LiDAR) are on
+            log::debug!("Drive disable (zero wheels)");
             component_state
                 .wheel_motor_enabled
                 .store(false, Ordering::Relaxed);
             component_state.linear_velocity.store(0, Ordering::Relaxed);
             component_state.angular_velocity.store(0, Ordering::Relaxed);
-            // Send velocity 0,0 then mode 0x00
-            pkt.set_velocity(0, 0);
+            component_state.left_wheel_speed.store(0, Ordering::Relaxed);
+            component_state
+                .right_wheel_speed
+                .store(0, Ordering::Relaxed);
+            if component_state.motor_mode == 1 {
+                pkt.set_motor_speed(0, 0);
+            } else {
+                pkt.set_velocity(0, 0);
+            }
             send_packet(port, pkt)?;
-            pkt.set_motor_mode(0x00);
-            send_packet(port, pkt)
+            if !component_state.any_active() {
+                component_state
+                    .motor_mode_set
+                    .store(false, Ordering::Relaxed);
+                pkt.set_motor_mode(0x00);
+                send_packet(port, pkt)?;
+            }
+            Ok(())
         }
         ComponentAction::Reset { .. } => {
             // Emergency stop: immediate halt, all components off
@@ -385,39 +406,111 @@ fn handle_drive(
             if let (Some(SensorValue::F32(linear)), Some(SensorValue::F32(angular))) =
                 (config.get("linear"), config.get("angular"))
             {
-                let linear_units = (linear * VELOCITY_TO_DEVICE_UNITS) as i16;
-                let angular_units = (angular * VELOCITY_TO_DEVICE_UNITS) as i16;
-                // Store velocity for heartbeat to send continuously
+                let half_track = component_state.wheel_base_m * 0.5;
+                // Factory Viomi V8 / CRL-200S `CMD 0x66` scaling (everest-server TParams):
+                // linear_ticks_s = linear_m_s * wheel_speed_scale (4316.19)
+                // angular_ticks_s = angular_rad_s * (wheel_base_m / 2) * wheel_speed_scale (521.83)
+                let linear_units = (linear * component_state.wheel_speed_scale).round() as i32;
+                let angular_units =
+                    (angular * half_track * component_state.wheel_speed_scale).round() as i32;
+                let left_units =
+                    ((linear - angular * half_track) * component_state.wheel_speed_scale).round()
+                        as i32;
+                let right_units =
+                    ((linear + angular * half_track) * component_state.wheel_speed_scale).round()
+                        as i32;
+
+                if *linear != 0.0 || *angular != 0.0 {
+                    component_state
+                        .wheel_motor_enabled
+                        .store(true, Ordering::Relaxed);
+                }
+
+                // Store targets for heartbeat to send continuously
                 component_state
                     .linear_velocity
                     .store(linear_units, Ordering::Relaxed);
                 component_state
                     .angular_velocity
                     .store(angular_units, Ordering::Relaxed);
-                log::debug!(
-                    "Drive velocity: linear={:.3} m/s ({} units), angular={:.3} rad/s ({} units)",
-                    linear,
-                    linear_units,
-                    angular,
-                    angular_units
-                );
-                pkt.set_velocity(linear_units, angular_units);
+                component_state
+                    .left_wheel_speed
+                    .store(left_units, Ordering::Relaxed);
+                component_state
+                    .right_wheel_speed
+                    .store(right_units, Ordering::Relaxed);
+
+                if component_state.motor_mode == 1 {
+                    log::debug!(
+                        "Drive velocity (mode 1 / 0x67): linear={:.3} m/s, angular={:.3} rad/s -> left={} right={} ticks/s",
+                        linear,
+                        angular,
+                        left_units,
+                        right_units
+                    );
+                    pkt.set_motor_speed(left_units, right_units);
+                } else {
+                    log::debug!(
+                        "Drive velocity (mode 2 / 0x66): linear={:.3} m/s ({} ticks/s), angular={:.3} rad/s ({} ticks/s)",
+                        linear,
+                        linear_units,
+                        angular,
+                        angular_units
+                    );
+                    pkt.set_velocity(linear_units, angular_units);
+                }
                 return send_packet(port, pkt);
             }
             // Check for tank drive mode (left + right) - continuous
             if let (Some(SensorValue::F32(left)), Some(SensorValue::F32(right))) =
                 (config.get("left"), config.get("right"))
             {
-                let left_units = (left * VELOCITY_TO_DEVICE_UNITS) as i16;
-                let right_units = (right * VELOCITY_TO_DEVICE_UNITS) as i16;
-                log::debug!(
-                    "Drive tank: left={:.3} m/s ({} units), right={:.3} m/s ({} units)",
-                    left,
-                    left_units,
-                    right,
-                    right_units
-                );
-                pkt.set_motor_speed(left_units, right_units);
+                let left_units = (left * component_state.wheel_speed_scale).round() as i32;
+                let right_units = (right * component_state.wheel_speed_scale).round() as i32;
+                let linear = 0.5 * (left + right);
+                let angular = (right - left) / component_state.wheel_base_m;
+                let half_track = component_state.wheel_base_m * 0.5;
+                let linear_units = (linear * component_state.wheel_speed_scale).round() as i32;
+                let angular_units =
+                    (angular * half_track * component_state.wheel_speed_scale).round() as i32;
+
+                if *left != 0.0 || *right != 0.0 {
+                    component_state
+                        .wheel_motor_enabled
+                        .store(true, Ordering::Relaxed);
+                }
+                component_state
+                    .linear_velocity
+                    .store(linear_units, Ordering::Relaxed);
+                component_state
+                    .angular_velocity
+                    .store(angular_units, Ordering::Relaxed);
+                component_state
+                    .left_wheel_speed
+                    .store(left_units, Ordering::Relaxed);
+                component_state
+                    .right_wheel_speed
+                    .store(right_units, Ordering::Relaxed);
+
+                if component_state.motor_mode == 1 {
+                    log::debug!(
+                        "Drive tank (mode 1 / 0x67): left={:.3} m/s ({} ticks/s), right={:.3} m/s ({} ticks/s)",
+                        left,
+                        left_units,
+                        right,
+                        right_units
+                    );
+                    pkt.set_motor_speed(left_units, right_units);
+                } else {
+                    log::debug!(
+                        "Drive tank (mode 2 / 0x66): left={:.3} right={:.3} -> lin={} ang={} ticks/s",
+                        left,
+                        right,
+                        linear_units,
+                        angular_units
+                    );
+                    pkt.set_velocity(linear_units, angular_units);
+                }
                 return send_packet(port, pkt);
             }
             Err(Error::InvalidParameter(
@@ -501,9 +594,21 @@ fn handle_lidar(
             pkt.set_lidar_power(false);
             send_packet(port, pkt)
         }
-        ComponentAction::Configure { .. } => {
-            // PWM is controlled by sangamio.toml, not by upstream clients
-            log::warn!("Lidar Configure ignored - PWM is set in sangamio.toml");
+        ComponentAction::Configure { config } => {
+            let pwm = match config.get("pwm") {
+                Some(SensorValue::U8(p)) => Some((*p).min(100)),
+                Some(SensorValue::U32(p)) => Some((*p).min(100) as u8),
+                Some(SensorValue::F32(p)) if *p >= 0.0 => Some((*p).min(100.0) as u8),
+                _ => None,
+            };
+            if let Some(pwm) = pwm {
+                log::debug!("Lidar PWM configure: {}%", pwm);
+                component_state.lidar_pwm.store(pwm, Ordering::Relaxed);
+                if component_state.lidar_enabled.load(Ordering::Relaxed) {
+                    pkt.set_lidar_pwm(pwm);
+                    send_packet(port, pkt)?;
+                }
+            }
             Ok(())
         }
         _ => Err(Error::NotImplemented(format!(
@@ -598,6 +703,32 @@ fn handle_cliff_ir(
         }
         _ => Err(Error::NotImplemented(format!(
             "Cliff IR does not support {:?}",
+            action
+        ))),
+    }
+}
+
+/// Handle 5V peripheral/sensor power rail commands (CMD 0x9D)
+///
+/// Controls the 5V rail powering bumper switches, wheel encoders, and Delta-2D LiDAR.
+fn handle_sensor_power(
+    port: &Arc<Mutex<Box<dyn SerialPort>>>,
+    pkt: &mut TxPacket,
+    action: &ComponentAction,
+) -> Result<()> {
+    match action {
+        ComponentAction::Enable { .. } => {
+            log::debug!("5V sensor power rail enable (0x9D=1)");
+            pkt.set_sensor_power(true);
+            send_packet(port, pkt)
+        }
+        ComponentAction::Disable { .. } => {
+            log::debug!("5V sensor power rail disable (0x9D=0)");
+            pkt.set_sensor_power(false);
+            send_packet(port, pkt)
+        }
+        _ => Err(Error::NotImplemented(format!(
+            "Sensor power only supports Enable/Disable, got {:?}",
             action
         ))),
     }

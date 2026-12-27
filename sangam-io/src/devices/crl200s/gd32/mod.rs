@@ -61,6 +61,7 @@ mod heartbeat;
 pub mod packet;
 pub mod protocol;
 mod reader;
+mod speaker;
 mod state;
 
 // Public re-exports
@@ -71,7 +72,7 @@ use crate::config::AxisTransform3D;
 use crate::core::types::{Command, SensorGroupData, StreamSender};
 use crate::devices::crl200s::constants::{INIT_RETRY_DELAY_MS, SERIAL_READ_TIMEOUT_MS};
 use crate::error::{Error, Result};
-use packet::{TxPacket, initialize_packet};
+use packet::{TxPacket, initialize_packet, protocol_sync_packet};
 use serialport::SerialPort;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,7 +102,14 @@ impl GD32Driver {
     /// - `port_path`: Serial port path (e.g., "/dev/ttyS3")
     /// - `heartbeat_interval_ms`: Interval for heartbeat commands (20-50ms)
     /// - `lidar_pwm`: Initial PWM value for lidar motor (0-100%)
-    pub fn new(port_path: &str, heartbeat_interval_ms: u64, lidar_pwm: u8) -> Result<Self> {
+    pub fn new(
+        port_path: &str,
+        heartbeat_interval_ms: u64,
+        lidar_pwm: u8,
+        motor_mode: u8,
+        wheel_base_m: f32,
+        wheel_speed_scale: f32,
+    ) -> Result<Self> {
         let port = serialport::new(port_path, 115200)
             .timeout(Duration::from_millis(SERIAL_READ_TIMEOUT_MS))
             .open()
@@ -112,7 +120,13 @@ impl GD32Driver {
             log::warn!("Failed to clear serial input buffer: {}", e);
         }
 
-        log::debug!("GD32 driver: lidar PWM configured to {}%", lidar_pwm);
+        log::info!(
+            "GD32 driver: lidar_pwm={}%, motor_mode=0x{:02X}, wheel_base={:.4}m, wheel_speed_scale={:.1}",
+            lidar_pwm,
+            motor_mode,
+            wheel_base_m,
+            wheel_speed_scale
+        );
 
         Ok(Self {
             port: Arc::new(Mutex::new(port)),
@@ -120,7 +134,12 @@ impl GD32Driver {
             shutdown: Arc::new(AtomicBool::new(false)),
             heartbeat_handle: None,
             reader_handle: None,
-            component_state: Arc::new(ComponentState::new(lidar_pwm)),
+            component_state: Arc::new(ComponentState::with_config(
+                lidar_pwm,
+                motor_mode,
+                wheel_base_m,
+                wheel_speed_scale,
+            )),
         })
     }
 
@@ -130,8 +149,20 @@ impl GD32Driver {
     pub fn initialize(&mut self) -> Result<()> {
         log::info!("Initializing GD32 device...");
 
-        // Send init commands (like sangam-io2-backup approach)
-        // Don't wait for response here - reader thread will handle it
+        // 1. Protocol sync (0x0C = 0x01) wakes GD32 after cold boot / standby
+        let sync_pkt = protocol_sync_packet();
+        {
+            let mut port = self
+                .port
+                .lock()
+                .map_err(|e| Error::MutexPoisoned(format!("serial port (sync): {}", e)))?;
+            if let Err(e) = sync_pkt.send_to(&mut *port) {
+                log::warn!("Protocol sync (0x0C) send failed: {}", e);
+            }
+        }
+        thread::sleep(Duration::from_millis(INIT_RETRY_DELAY_MS));
+
+        // 2. Send init/IMU-zero commands (0x08)
         let init_pkt = initialize_packet();
 
         for attempt in 1..=5 {
@@ -147,7 +178,26 @@ impl GD32Driver {
             thread::sleep(Duration::from_millis(INIT_RETRY_DELAY_MS));
         }
 
-        log::info!("GD32 initialization sequence sent");
+        // 3. Enable 5V peripheral/sensor rail (0x9D=1) and cliff IR LEDs (0x78=1).
+        // On Viomi V8 / GD32 2.0.1, 0x9D=1 is required to power bumper switches,
+        // wheel Hall encoders, and the Delta-2D LiDAR 5V rail.
+        {
+            let mut port = self
+                .port
+                .lock()
+                .map_err(|e| Error::MutexPoisoned(format!("serial port (sensor power): {}", e)))?;
+            let mut pkt = TxPacket::new();
+            pkt.set_sensor_power(true);
+            if let Err(e) = pkt.send_to(&mut *port) {
+                log::warn!("Sensor power (0x9D=1) send failed: {}", e);
+            }
+            pkt.set_cliff_ir(true);
+            if let Err(e) = pkt.send_to(&mut *port) {
+                log::warn!("Cliff IR (0x78=1) send failed: {}", e);
+            }
+        }
+
+        log::info!("GD32 initialization sequence sent (0x0C, 0x08, 0x9D=1, 0x78=1)");
         Ok(())
     }
 
