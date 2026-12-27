@@ -19,31 +19,71 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// Parse config path from command line arguments.
+struct CliOptions {
+    config_path: String,
+    inhibit_motion: bool,
+    watchdog_ms: Option<u64>,
+}
+
+/// Parse command line arguments.
 ///
 /// Supports:
-/// - `sangam-io <path>` (positional)
-/// - `sangam-io --config <path>` (flag-based)
-/// - `sangam-io -c <path>` (short flag)
+/// - `sangam-io <path>` (positional config path)
+/// - `sangam-io --config <path>` / `-c <path>`
+/// - `sangam-io --inhibit-motion` (immutable bench mode: blocks wheel motion)
+/// - `sangam-io --watchdog-ms <ms>` (override drive command watchdog timeout)
 ///
-/// Defaults to `/etc/sangamio.toml` if not specified.
-fn parse_config_path() -> String {
+/// Defaults config path to `/etc/sangamio.toml` if not specified.
+fn parse_cli_args() -> Result<CliOptions> {
     let args: Vec<String> = env::args().collect();
+    let mut config_path: Option<String> = None;
+    let mut inhibit_motion = false;
+    let mut watchdog_ms: Option<u64> = None;
 
-    // Look for --config or -c flag
-    for i in 1..args.len() {
-        if (args[i] == "--config" || args[i] == "-c") && i + 1 < args.len() {
-            return args[i + 1].clone();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                if i + 1 >= args.len() {
+                    return Err(Error::Config(format!("{} requires a path argument", args[i])));
+                }
+                config_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--inhibit-motion" => {
+                inhibit_motion = true;
+                i += 1;
+            }
+            "--watchdog-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Error::Config(
+                        "--watchdog-ms requires an integer millisecond argument".to_string(),
+                    ));
+                }
+                let ms: u64 = args[i + 1].parse().map_err(|_| {
+                    Error::Config(format!(
+                        "Invalid --watchdog-ms value '{}': expected non-negative integer",
+                        args[i + 1]
+                    ))
+                })?;
+                watchdog_ms = Some(ms);
+                i += 2;
+            }
+            arg if !arg.starts_with('-') && config_path.is_none() => {
+                config_path = Some(arg.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(Error::Config(format!("Unknown argument: {}", other)));
+            }
         }
     }
 
-    // Fall back to first positional argument (if it doesn't start with -)
-    if args.len() > 1 && !args[1].starts_with('-') {
-        return args[1].clone();
-    }
-
-    // Default path
-    "/etc/sangamio.toml".to_string()
+    Ok(CliOptions {
+        config_path: config_path.unwrap_or_else(|| "/etc/sangamio.toml".to_string()),
+        inhibit_motion,
+        watchdog_ms,
+    })
 }
 
 fn main() -> Result<()> {
@@ -52,18 +92,29 @@ fn main() -> Result<()> {
 
     log::info!("SangamIO v0.3.0 starting...");
 
-    // Get config path from args or default
-    // Supports: sangam-io <path> OR sangam-io --config <path>
-    let config_path = parse_config_path();
+    // Parse CLI flags and load configuration
+    let cli = parse_cli_args()?;
 
-    // Load configuration
-    log::info!("Using config: {}", config_path);
-    let config = Config::load(&config_path)?;
+    log::info!("Using config: {}", cli.config_path);
+    let mut config = Config::load(&cli.config_path)?;
+
+    if cli.inhibit_motion {
+        config.safety.inhibit_motion = true;
+    }
+    if let Some(ms) = cli.watchdog_ms {
+        config.safety.drive_watchdog_ms = ms;
+    }
 
     log::info!(
         "Device: {} ({})",
         config.device.name,
         config.device.device_type
+    );
+    log::info!(
+        "Safety: stop_on_disconnect={}, drive_watchdog_ms={}, inhibit_motion={}",
+        config.safety.stop_on_disconnect,
+        config.safety.drive_watchdog_ms,
+        config.safety.inhibit_motion
     );
 
     // Create device driver
@@ -207,6 +258,7 @@ fn main() -> Result<()> {
                 let recv_serializer = create_serializer();
                 let recv_running = Arc::clone(&running);
                 let registry_clone = Arc::clone(&udp_client_registry);
+                let safety_clone = config.safety.clone();
 
                 // Spawn receiver thread (commands only - no publisher needed)
                 let _recv_handle = thread::Builder::new()
@@ -219,6 +271,7 @@ fn main() -> Result<()> {
                             driver_clone,
                             recv_running,
                             conn_alive,
+                            safety_clone,
                         );
                         if let Err(e) = receiver.run(stream) {
                             log::error!("TCP receiver error: {}", e);

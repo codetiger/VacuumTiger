@@ -549,11 +549,50 @@ impl NetworkConfig {
     }
 }
 
+/// Safety guardrails for client drive commands
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SafetyConfig {
+    /// Stop wheel motion if no drive velocity command arrives within this window (ms).
+    ///
+    /// Set to `0` to disable the watchdog timer (default for legacy clients).
+    /// Recommended: `500` for real hardware teleoperation / navigation control loops.
+    #[serde(default)]
+    pub drive_watchdog_ms: u64,
+
+    /// Stop wheel motion immediately when the TCP client disconnects.
+    ///
+    /// Leaves LiDAR spinning so reconnection does not require a laser spin-up cycle.
+    #[serde(default = "default_stop_on_disconnect")]
+    pub stop_on_disconnect: bool,
+
+    /// Bench mode: block all wheel drive enable and non-zero velocity commands.
+    ///
+    /// Can also be forced via `--inhibit-motion` CLI flag (immutable for the whole process).
+    #[serde(default)]
+    pub inhibit_motion: bool,
+}
+
+fn default_stop_on_disconnect() -> bool {
+    true
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            drive_watchdog_ms: 0,
+            stop_on_disconnect: default_stop_on_disconnect(),
+            inhibit_motion: false,
+        }
+    }
+}
+
 /// Root configuration
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub device: DeviceConfig,
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub safety: SafetyConfig,
 }
 
 /// Minimum heartbeat interval (hardware requirement)
@@ -773,5 +812,44 @@ wheel_mm_per_tick = 0.0
         ));
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("wheel_mm_per_tick must be finite and positive"));
+    }
+
+    #[test]
+    fn safety_section_uses_safe_defaults_when_omitted() {
+        let config = parse(&format!(
+            r#"
+[device]
+type = "roborock_s5max"
+name = "S5 Max"
+
+[device.roborock_s5max]
+{NETWORK}
+"#
+        ));
+        assert_eq!(config.safety.drive_watchdog_ms, 0);
+        assert!(config.safety.stop_on_disconnect);
+        assert!(!config.safety.inhibit_motion);
+    }
+
+    #[test]
+    fn safety_section_parses_explicit_overrides() {
+        let config = parse(&format!(
+            r#"
+[device]
+type = "roborock_s5max"
+name = "S5 Max"
+
+[device.roborock_s5max]
+{NETWORK}
+
+[safety]
+drive_watchdog_ms = 500
+stop_on_disconnect = false
+inhibit_motion = true
+"#
+        ));
+        assert_eq!(config.safety.drive_watchdog_ms, 500);
+        assert!(!config.safety.stop_on_disconnect);
+        assert!(config.safety.inhibit_motion);
     }
 }
