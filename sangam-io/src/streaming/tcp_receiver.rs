@@ -49,7 +49,9 @@
 //!
 //! # Safety Features
 //!
-//! - **Read timeout**: 500ms timeout allows periodic shutdown flag checks
+//! - **Read timeout**: 20-200ms (500ms without watchdog) allows periodic shutdown and watchdog checks
+//! - **Partial messages**: A message may arrive in several parts with pauses between them (Wi-Fi
+//!   stalls). The received part is kept across read timeouts, and the watchdog keeps running
 //! - **Buffer limit**: Commands > 1MB are rejected (DoS protection)
 //! - **Graceful shutdown**: Handles both global and per-connection flags
 
@@ -75,8 +77,10 @@ pub struct TcpReceiver {
     conn_alive: Arc<AtomicBool>,
     /// Safety guardrails (watchdog, disconnect stop, bench motion inhibit)
     safety: SafetyConfig,
-    /// Reusable buffer for reading command payloads (avoids allocation per command)
+    /// The message being received, length prefix included (reused to avoid allocation per command)
     read_buffer: Vec<u8>,
+    /// How many bytes of that message have arrived. Kept across read timeouts
+    received: usize,
     /// Tracks whether this client ever enabled or commanded wheel drive
     drive_used: bool,
     /// Tracks whether non-zero wheel motion is currently commanded
@@ -89,6 +93,9 @@ pub struct TcpReceiver {
 
 /// Initial capacity for command read buffer (typical command size)
 const INITIAL_BUFFER_CAPACITY: usize = 256;
+
+/// Size of the big-endian length before each message
+const LENGTH_PREFIX: usize = 4;
 
 impl TcpReceiver {
     /// Create a new TCP receiver
@@ -107,6 +114,7 @@ impl TcpReceiver {
             safety,
             // Pre-allocate buffer to avoid allocation on first command
             read_buffer: Vec::with_capacity(INITIAL_BUFFER_CAPACITY),
+            received: 0,
             drive_used: false,
             motion_active: false,
             last_drive_cmd: None,
@@ -186,40 +194,65 @@ impl TcpReceiver {
 
     /// Read a command from the client
     ///
-    /// Uses a reusable internal buffer to avoid allocation per command.
+    /// Reads from the socket at most once per call and returns `Ok(None)` until the whole message
+    /// is there. The caller therefore checks the drive watchdog even while a message trickles in,
+    /// and a read timeout in the middle of a message loses neither its bytes nor the connection.
     fn read_command(&mut self, stream: &mut TcpStream) -> Result<Option<Command>> {
-        // Read length prefix
-        let mut len_buf = [0u8; 4];
-        match stream.read_exact(&mut len_buf) {
-            Ok(_) => {
-                log::trace!("Read length prefix: {:?}", len_buf);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                log::trace!("EOF on length read");
-                return Err(Error::Io(e));
-            }
-            Err(e) => {
-                log::trace!("Error reading length: {:?}", e.kind());
-                return Err(Error::Io(e));
+        let expected = match self.message_len()? {
+            Some(len) => LENGTH_PREFIX + len,
+            None => LENGTH_PREFIX,
+        };
+        // Reuse buffer - no allocation if capacity sufficient
+        self.read_buffer.resize(expected, 0);
+
+        if self.received < expected {
+            match stream.read(&mut self.read_buffer[self.received..]) {
+                Ok(0) => {
+                    log::trace!("EOF after {} bytes of a message", self.received);
+                    return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                Ok(n) => self.received += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => {
+                    log::trace!("Error reading message: {:?}", e.kind());
+                    return Err(Error::Io(e));
+                }
             }
         }
 
-        let len = u32::from_be_bytes(len_buf) as usize;
+        match self.message_len()? {
+            Some(len) if self.received == LENGTH_PREFIX + len => {
+                self.received = 0;
+                self.serializer
+                    .deserialize_command(&self.read_buffer[LENGTH_PREFIX..LENGTH_PREFIX + len])
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Payload length of the message being received, or `None` until its length prefix is complete
+    fn message_len(&self) -> Result<Option<usize>> {
+        if self.received < LENGTH_PREFIX {
+            return Ok(None);
+        }
+        let mut prefix = [0u8; LENGTH_PREFIX];
+        prefix.copy_from_slice(&self.read_buffer[..LENGTH_PREFIX]);
+        let len = u32::from_be_bytes(prefix) as usize;
 
         // Sanity check on length
         if len > 1024 * 1024 {
             return Err(Error::Other(format!("Message too large: {} bytes", len)));
         }
-
-        // Reuse buffer - resize only if needed (no allocation if capacity sufficient)
-        self.read_buffer.clear();
-        self.read_buffer.resize(len, 0);
-        stream.read_exact(&mut self.read_buffer)?;
-
-        // Deserialize command
-        self.serializer.deserialize_command(&self.read_buffer)
+        Ok(Some(len))
     }
 
     fn check_drive_watchdog(&mut self) {
@@ -361,15 +394,19 @@ mod tests {
         }
     }
 
-    fn send_proto_command(stream: &mut TcpStream, cmd: proto::Command) {
+    fn encode_proto_command(cmd: proto::Command) -> Vec<u8> {
         let msg = proto::Message {
             topic: "command".to_string(),
             payload: Some(proto::message::Payload::Command(cmd)),
         };
         let payload = msg.encode_to_vec();
-        let len = (payload.len() as u32).to_be_bytes();
-        stream.write_all(&len).unwrap();
-        stream.write_all(&payload).unwrap();
+        let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(payload);
+        bytes
+    }
+
+    fn send_proto_command(stream: &mut TcpStream, cmd: proto::Command) {
+        stream.write_all(&encode_proto_command(cmd)).unwrap();
         stream.flush().unwrap();
     }
 
@@ -577,5 +614,72 @@ mod tests {
 
         let cmds = recorded.lock().unwrap();
         assert_eq!(cmds.len(), 1);
+    }
+
+    /// Seen over Wi-Fi: a command reaches the daemon in two parts, further apart than the read
+    /// timeout (20 ms with this watchdog).
+    #[test]
+    fn command_split_by_a_pause_is_received_and_keeps_the_connection() {
+        let whole = encode_proto_command(drive_velocity_proto(0.2, 0.3));
+        // Inside the length prefix, right after it, and inside the payload
+        for cut in [2, 4, 20] {
+            let safety = SafetyConfig {
+                drive_watchdog_ms: 80,
+                stop_on_disconnect: false,
+                inhibit_motion: false,
+            };
+            let (mut client, recorded, _running, handle) = spawn_receiver(safety);
+            client.set_nodelay(true).unwrap();
+
+            client.write_all(&whole[..cut]).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            client.write_all(&whole[cut..]).unwrap();
+            // The next command is read from its own first byte
+            send_proto_command(&mut client, lidar_enable_proto());
+            drop(client);
+
+            handle.join().unwrap().unwrap();
+
+            let cmds = recorded.lock().unwrap();
+            assert_eq!(cmds.len(), 2, "cut at byte {cut}: {:?}", *cmds);
+            assert!(matches!(
+                &cmds[0],
+                Command::ComponentControl {
+                    id,
+                    action: ComponentAction::Configure { config },
+                } if id == "drive"
+                    && matches!(config.get("linear"), Some(SensorValue::F32(v)) if (v - 0.2).abs() < 1e-6)
+            ));
+            assert!(matches!(
+                &cmds[1],
+                Command::ComponentControl { id, .. } if id == "lidar"
+            ));
+        }
+    }
+
+    #[test]
+    fn watchdog_stops_wheels_while_a_message_trickles_in() {
+        let safety = SafetyConfig {
+            drive_watchdog_ms: 80,
+            stop_on_disconnect: false,
+            inhibit_motion: false,
+        };
+        let (mut client, recorded, _running, handle) = spawn_receiver(safety);
+        client.set_nodelay(true).unwrap();
+        send_proto_command(&mut client, drive_velocity_proto(0.2, 0.0));
+
+        // One byte every 10 ms: no read ever times out, and the message never completes
+        let next = encode_proto_command(drive_velocity_proto(0.2, 0.0));
+        for byte in &next[..30] {
+            client.write_all(&[*byte]).unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            recorded.lock().unwrap().iter().any(is_zero_drive_configure),
+            "expected the watchdog to stop the wheels"
+        );
+        drop(client);
+        handle.join().unwrap().unwrap();
     }
 }
