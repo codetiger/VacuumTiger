@@ -29,14 +29,15 @@ class IMUProcessor:
     KI = 0.1      # Integral gain (increased for faster bias correction)
 
     # Scale factor: raw gyro to rad/s
-    # Raw units are 0.1 deg/s, convert to rad/s
-    GYRO_SCALE = 0.1 * (math.pi / 180.0)
+    # Matches empirically calibrated CRL200S_GYRO_SCALE in dhruva-slam/src/sensors/odometry/calibration.rs
+    GYRO_SCALE = 0.01025 * (math.pi / 180.0)
 
     # Gravity scale (LP filtered gravity vector)
     GRAVITY_SCALE = 1.0 / 1000.0
 
     def __init__(self, sample_rate_hz: float = 110.0):
         self.dt = 1.0 / sample_rate_hz
+        self._last_timestamp_us = None
 
         # Quaternion [w, x, y, z]
         self.q = [1.0, 0.0, 0.0, 0.0]
@@ -55,7 +56,8 @@ class IMUProcessor:
         self._decimation = 5
 
     def process(self, gyro_x: int, gyro_y: int, gyro_z: int,
-                tilt_x: int, tilt_y: int, tilt_z: int) -> tuple:
+                tilt_x: int, tilt_y: int, tilt_z: int,
+                timestamp_us: int | None = None) -> tuple:
         """
         Process IMU data using Mahony AHRS filter.
 
@@ -66,6 +68,7 @@ class IMUProcessor:
             tilt_x: LP gravity X
             tilt_y: LP gravity Y
             tilt_z: LP gravity Z
+            timestamp_us: Optional sensor packet timestamp in microseconds for exact dt
 
         Note: SangamIO applies axis transforms via [device.hardware.frame_transforms.imu_gyro]
         so input data is already in ROS REP-103 convention.
@@ -73,6 +76,13 @@ class IMUProcessor:
         Returns:
             (roll, pitch, yaw) in degrees
         """
+        dt = self.dt
+        if timestamp_us is not None and timestamp_us > 0:
+            if self._last_timestamp_us is not None and timestamp_us > self._last_timestamp_us:
+                measured_dt = (timestamp_us - self._last_timestamp_us) * 1e-6
+                if 0.001 <= measured_dt <= 0.1:
+                    dt = measured_dt
+            self._last_timestamp_us = timestamp_us
 
         # Calibration phase - collect bias samples
         if self._calibration_count < self._calibration_duration:
@@ -133,9 +143,9 @@ class IMUProcessor:
             ez = ax * vy - ay * vx
 
             # Integral feedback
-            self.integral_error[0] += ex * self.dt
-            self.integral_error[1] += ey * self.dt
-            self.integral_error[2] += ez * self.dt
+            self.integral_error[0] += ex * dt
+            self.integral_error[1] += ey * dt
+            self.integral_error[2] += ez * dt
 
             # Apply feedback
             gx += self.KP * ex + self.KI * self.integral_error[0]
@@ -149,10 +159,10 @@ class IMUProcessor:
         dq3 = 0.5 * (q0 * gz + q1 * gy - q2 * gx)
 
         # Integrate
-        self.q[0] += dq0 * self.dt
-        self.q[1] += dq1 * self.dt
-        self.q[2] += dq2 * self.dt
-        self.q[3] += dq3 * self.dt
+        self.q[0] += dq0 * dt
+        self.q[1] += dq1 * dt
+        self.q[2] += dq2 * dt
+        self.q[3] += dq3 * dt
 
         # Normalize quaternion
         norm = math.sqrt(sum(x * x for x in self.q))
@@ -192,6 +202,7 @@ class IMUProcessor:
         """Reset orientation to identity."""
         self.q = [1.0, 0.0, 0.0, 0.0]
         self.integral_error = [0.0, 0.0, 0.0]
+        self._last_timestamp_us = None
         self._counter = 0
 
     def recalibrate(self):

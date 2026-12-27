@@ -21,6 +21,57 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _configure_macos_appkit():
+    """Prevent macOS AppKit from treating CLI subcommands (e.g. 'sensor') as files to open.
+
+    On recent macOS versions, AppKit's default NSTreatUnknownArgumentsAsOpen=YES
+    triggers -[NSApplication _doOpenFile:ok:tryTemp:] for CLI args and crashes
+    PyQt5 5.15 with std::bad_alloc on startup.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        import ctypes
+        import ctypes.util
+
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        ctypes.cdll.LoadLibrary(ctypes.util.find_library("Foundation"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        def msg(obj, sel, *args, restype=ctypes.c_void_p, argtypes=()):
+            fn = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(
+                ("objc_msgSend", objc)
+            )
+            return fn(obj, objc.sel_registerName(sel), *args)
+
+        defaults = msg(objc.objc_getClass(b"NSUserDefaults"), b"standardUserDefaults")
+        key = msg(
+            objc.objc_getClass(b"NSString"),
+            b"stringWithUTF8String:",
+            b"NSTreatUnknownArgumentsAsOpen",
+            argtypes=(ctypes.c_char_p,),
+        )
+        val = msg(
+            objc.objc_getClass(b"NSNumber"),
+            b"numberWithBool:",
+            False,
+            argtypes=(ctypes.c_bool,),
+        )
+        ns_dict = msg(
+            objc.objc_getClass(b"NSDictionary"),
+            b"dictionaryWithObject:forKey:",
+            val,
+            key,
+            argtypes=(ctypes.c_void_p, ctypes.c_void_p),
+        )
+        msg(defaults, b"registerDefaults:", ns_dict, restype=None, argtypes=(ctypes.c_void_p,))
+    except Exception as e:
+        logger.debug(f"Could not set NSTreatUnknownArgumentsAsOpen: {e}")
+
+
 def run_sensor_mode(args):
     """Run sensor mode - connects to SangamIO for raw sensor data."""
     from ui.main_window import MainWindow
@@ -30,6 +81,7 @@ def run_sensor_mode(args):
     if args.log_raw_packets:
         logger.info("Raw packet logging ENABLED")
 
+    _configure_macos_appkit()
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
 
@@ -60,6 +112,7 @@ def run_slam_mode(args):
     if args.command_port:
         logger.info(f"Command port: {args.command_port}")
 
+    _configure_macos_appkit()
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
 
@@ -100,7 +153,8 @@ def main():
         help="Sensor mode - connect to SangamIO for raw sensor visualization"
     )
     sensor_parser.add_argument(
-        "--robot",
+        "--robot", "--host",
+        dest="robot",
         default="192.168.68.101",
         help="SangamIO hostname or IP address (default: 192.168.68.101)"
     )
